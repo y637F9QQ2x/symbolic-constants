@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Symbolic Constants",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Name constants with #define and enum names",
+  "longdescription": "Shows integer constants as the names they stand for. Point at an operand and choose from every known name with that value, as with Set Equate in Ghidra or symbolic constants in IDA Pro. The name is shown through a small enumeration and the operand's enum display, so it appears in the disassembly and the IL views.\n\n## Features\n\n- One searchable list of names for a value, from four offline sources: bundled #define constants of Windows (win32metadata constants that are in no enumeration, such as HKEY_*, INFINITE, DLL_PROCESS_*, SC_MANAGER_*, SERVICE_*, STATUS_*, EXCEPTION_*, WM_*, CRYPT_*, PROV_*, CSIDL_*, INTERNET_*, HTTP_* and WINHTTP_*) and Linux (musl, with per-architecture values: PROT_*, MAP_*, O_*, errno, signals, AF_*, SOCK_*, IPPROTO_*, socket options, CLONE_*, PR_*, PTRACE_* and more); the enumerations of the view; the enumerations of its type libraries that are not imported yet; and #define constants imported from your own headers.\n- Ranked: the families the surrounding call expects come first (RegOpenKeyEx argument 0: HKEY_*, socket: AF_*, SOCK_*, IPPROTO_*, mmap: PROT_*, MAP_*), then the families you used recently, then view, type library, bundled and header names.\n- Matches 64-bit operands that hold sign-extended 32-bit values (0xffffffff80000002 is HKEY_LOCAL_MACHINE).\n- Applies to one operand, or to every matching operand of the function, of a selection or of the whole program, and keeps displays that were set before unless you choose to replace them.\n- An Equates table of the names in use, and Remove Equate, which restores the previous displays.\n- Import #define Constants from Header... turns the integer #define lines of a C header (casts, function-like macros such as CTL_CODE, comments and continuations included) into enumerations.\n\n## Usage\n\nUse the commands in `Plugins > Symbolic Constants`: Name Constant... (on an instruction), Name Constant in Selection..., Look Up Value... (a report, no changes), Show Equates Table, Remove Equate... and Import #define Constants from Header.... Commands run in the background with Cancel; the changes of a command are one undo step. Settings are under `Settings > Symbolic Constants`.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

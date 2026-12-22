@@ -2,7 +2,10 @@
 
 * :func:`platform_os` and :func:`arch_tag` turn Binary Ninja platform and
   architecture names into the operating system and architecture tags of the
-  bundled data; :func:`data_model` gives the C data model for header casts.
+  bundled data; :func:`data_model` gives the C data model for header casts
+  and :func:`char_signed` whether plain ``char`` is signed there.
+  :func:`data_models` and :func:`char_signedness` give every possibility
+  when what decides them is not known (no value is ever taken from a guess).
 * :data:`API_HINTS` maps an argument of a well-known API (``RegOpenKeyExW``
   argument 0, ``mmap`` argument 2...) to the constant families it takes.  The
   hints only move those families to the top of the list of names; nothing is
@@ -21,7 +24,10 @@ __all__ = [
     "MAX_CALLEE",
     "TYPELIB_ENUMS",
     "arch_tag",
+    "char_signed",
+    "char_signedness",
     "data_model",
+    "data_models",
     "families_for_call",
     "normalize_callee",
     "platform_os",
@@ -44,6 +50,11 @@ _ARCH_TAGS: Mapping[str, str] = MappingProxyType({
 _WINDOWS_ARCH_TAGS: Mapping[str, str] = MappingProxyType({
     "x86_64": "x64", "x86": "x86", "i386": "x86", "aarch64": "arm64", "arm64": "arm64",
 })
+#: Architecture name families (name prefixes) whose ELF ABI makes plain ``char`` unsigned: ARM and AArch64
+#: (``armv7``, ``thumb2eb``, ``arm64e``...), PowerPC (``ppc``, ``ppc_spe``, ``ppc_ps``, ``ppc_qpx``,
+#: ``ppcvle32``...), RISC-V (``rv32gc``, ``rv64gc``, ``riscv32``...) and s390.  This is decided from the name
+#: family, not from :data:`_ARCH_TAGS`, which only lists the architectures of the bundled data.
+_UNSIGNED_CHAR_PREFIXES = ("aarch64", "arm", "thumb", "ppc", "powerpc", "rv32", "rv64", "rv128", "riscv", "s390")
 
 #: Enumerations of Binary Ninja's Windows type libraries (named as in win32metadata) that some hints name:
 #: their members are not in the bundled set because win32metadata already has them as enumeration members,
@@ -169,6 +180,54 @@ def data_model(os: object, address_size: object) -> str:
     if address_size == 8 and not isinstance(address_size, bool):
         return "LLP64" if os == "windows" else "LP64"
     return "ILP32"
+
+
+def char_signed(os: object, arch_name: object) -> bool:
+    """Whether plain ``char`` is signed for C code of operating system ``os`` on the architecture ``arch_name``.
+
+    MSVC (Windows on every architecture) and Apple's ABIs make it signed; the
+    ELF ABIs of ARM, AArch64, PowerPC, RISC-V and s390 make it unsigned (every
+    variant of those families, see :data:`_UNSIGNED_CHAR_PREFIXES`), and x86,
+    x86_64, MIPS, LoongArch and unknown architectures signed.
+    """
+    if os in ("windows", "mac") or not isinstance(arch_name, str):
+        return True
+    return not arch_name.strip().lower().startswith(_UNSIGNED_CHAR_PREFIXES)
+
+
+def data_models(os: Optional[str], address_size: Optional[int]) -> Tuple[str, ...]:
+    """Every data model a target may have: one when what decides it is known.
+
+    ``os`` is the operating system of :func:`platform_os` (None when the view's platform is not known: it
+    could be Windows or another one), ``address_size`` the view's address size (None when not known). An
+    ``unknown`` system (a platform that was read but is of no known system, such as EFI) decides no more than
+    None: a 64-bit target of it may be LLP64 (an MS-ABI firmware) as well as LP64.
+    """
+    undecided = os is None or os == "unknown"
+    if address_size is None:
+        wide = ("LLP64",) if os == "windows" else ("LP64",) if not undecided else ("LP64", "LLP64")
+        return ("ILP32",) + wide
+    if address_size != 8 or isinstance(address_size, bool):
+        return ("ILP32",)
+    if undecided:
+        return ("LP64", "LLP64")
+    return (data_model(os, address_size),)
+
+
+def char_signedness(os: Optional[str], arch_name: Optional[str]) -> Tuple[bool, ...]:
+    """Every signedness plain ``char`` may have for a target (see :func:`char_signed`): one when it is decided.
+
+    ``os`` is None when the view's platform is not known (it could be Windows or macOS, where ``char`` is
+    signed, or another system), ``arch_name`` None when the view's architecture is not known.
+    """
+    if os in ("windows", "mac"):
+        return (True,)
+    if arch_name is None:
+        return (True, False)
+    by_arch = char_signed("linux", arch_name)
+    if os is None:
+        return tuple(dict.fromkeys((True, by_arch)))
+    return (char_signed(os, arch_name),)
 
 
 def normalize_callee(name: object) -> str:

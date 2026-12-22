@@ -4,7 +4,8 @@ Every parser of the core reads its input through :class:`ByteReader`: a read
 past the end raises :class:`~.errors.ParseError`, never ``IndexError``, and
 no size or offset taken from the input is trusted.  Searches for line ends
 look at one window of at most ``max_len + 1`` bytes (64 KiB per step while an
-over-long line is skipped), so no single call scans a whole large buffer; the
+over-long line is skipped, or while :meth:`ByteReader.span` finds the end of a
+line of any length), so no single call scans a whole large buffer; the
 search for a carriage return stops at the line feed that ends the line, and
 only the line itself is copied, so reading a buffer line by line is linear.
 """
@@ -12,7 +13,7 @@ only the line itself is copied, so reading a buffer line by line is linear.
 from __future__ import annotations
 
 import zlib
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 from .errors import LimitError, ParseError
 
@@ -128,6 +129,25 @@ class ByteReader:
                 return self._after_terminator(end)
             pos = window_end
         return total
+
+    def span(self) -> Optional[Tuple[int, int]]:
+        """``(start, end)`` of the next line without its terminator (LF, CRLF or CR), whatever its length, and the
+        reader moves past it; ``None`` at the end of the buffer.  Nothing is copied: the line end is searched one
+        window of 64 KiB at a time, so no single call scans more than that."""
+        total = len(self._view)
+        start = self._pos
+        if start >= total:
+            return None
+        pos = start
+        while pos < total:
+            window_end = min(total, pos + _SKIP_WINDOW)
+            end = self._line_end(pos, window_end)
+            if end >= 0:
+                self._pos = self._after_terminator(end)
+                return start, end
+            pos = window_end
+        self._pos = total
+        return start, total
 
     def line(self, max_len: int) -> Optional[bytes]:
         """The next line without its terminator (LF, CRLF or CR); ``None`` at the end of the buffer.

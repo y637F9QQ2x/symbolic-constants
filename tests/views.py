@@ -146,3 +146,27 @@ def hlil_call(function: bn.Function, address: int, callee: str, callee_address: 
                                           address=address, lines=[line])
     function.llil_at[address] = bn.LowLevelILInstruction(address, [statement])
     return call_expr
+
+
+def hlil_statement(function: bn.Function, address: int,
+                   lines: Sequence[Sequence[bn.InstructionTextToken]]) -> bn.HighLevelILInstruction:
+    """An HLIL statement at ``address`` written over several lines (``lines`` holds their tokens).
+
+    Binary Ninja writes a large array initializer this way, with one integer
+    token per element and no operand index on any of them.
+    """
+    text_lines = [bn.DisassemblyTextLine(list(tokens), address) for tokens in lines]
+    statement = bn.HighLevelILInstruction(OP.HLIL_ASSIGN, (bn.HighLevelILInstruction(OP.HLIL_VAR, ()),),
+                                          address=address, lines=text_lines)
+    function.llil_at[address] = bn.LowLevelILInstruction(address, [statement])
+    return statement
+
+
+def loose_constants(value: int, size: int, count: int) -> List[bn.InstructionTextToken]:
+    """``count`` integer tokens of ``value`` that are no instruction operand (as in an array initializer)."""
+    return [token(TT.IntegerToken, hex(value), value, size) for _ in range(count)]
+
+
+def ops(where) -> tuple:
+    """The ``(address, operand)`` of the operands of an outcome list (each entry also names its function)."""
+    return tuple((address, operand) for address, operand, _function in where)

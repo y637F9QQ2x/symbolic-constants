@@ -225,3 +225,66 @@ def test_lookup_with_architecture_tags_per_operating_system():
     assert corpus.lookup(64, 4, "linux", {"linux": None}) == ()
     assert corpus_mod.arch_for({"linux": 5}, "linux") is None and corpus_mod.arch_for("arm", "linux") == "arm"
     assert flag_members(corpus, "bundled:linux:O", 4, tags) == (("O_CREAT", 64), ("O_RDONLY", 0))
+
+
+def _source(source: str, count: int, members: int = 1):
+    records = [(Family(f"{source}:E{index}", f"E{index}", "t", "any", False, source),
+                [(f"{source.upper()}_{index}_{member}", member) for member in range(members)]) for index in range(count)]
+    corpus, skipped = from_records(source, records)
+    assert skipped == 0
+    return corpus
+
+
+def test_the_bundled_view_and_type_library_corpora_merge_at_their_full_caps():
+    """name_sources merges three sources; the view and the type libraries may each fill their own caps."""
+    from pathlib import Path
+
+    raw = (Path(__file__).resolve().parent.parent / "symbolic_constants" / "data" / "constants.json.gz").read_bytes()
+    bundled = load_bundled(raw)
+    view = _source("view", corpus_mod.MAX_SOURCE_FAMILIES)
+    typelib = _source("typelib", corpus_mod.MAX_SOURCE_FAMILIES)
+    merged = merge(bundled, view, typelib)
+    assert len(merged.families) == len(bundled.families) + 2 * corpus_mod.MAX_SOURCE_FAMILIES == 65_584
+    assert len(merged) == len(bundled) + 2 * corpus_mod.MAX_SOURCE_FAMILIES
+
+
+def test_the_caps_of_a_merge_follow_its_inputs(monkeypatch):
+    first, second, third = _source("bundled", 2, 3), _source("view", 2, 3), _source("typelib", 2, 3)
+    monkeypatch.setattr(corpus_mod, "MAX_SOURCE_FAMILIES", 2)  # each input fills the source caps exactly
+    monkeypatch.setattr(corpus_mod, "MAX_SOURCE_CONSTANTS", 6)
+    merged = merge(first, second, third)
+    assert len(merged.families) == 6 and len(merged) == 18
+    assert len(merge(first, first)) == 6  # duplicates once
+
+
+def test_from_records_offers_only_identifiers_but_the_alias_check_sees_every_member():
+    """The corpus keeps the names that can be offered; whether another member holds a value is judged on the
+    records themselves (enumplan.aliased_values), so a member the corpus leaves out still counts there."""
+    from symbolic_constants.core.enumplan import aliased_values
+
+    family = Family("view:KIND", "KIND", "enum KIND", "any", False, "view")
+    hidden = ["B$TWO", chr(0xC9) + "TAT_TWO", "B" * (corpus_mod.MAX_NAME + 1), "2ND"]
+    members = [(name, 5) for name in hidden] + [("A_ONE", 5), ("A_SIX", 6), ("B" * corpus_mod.MAX_NAME, 7)]
+    corpus, skipped = from_records("view", [(family, members)])
+    assert {c.name for c in corpus.constants} == {"A_ONE", "A_SIX", "B" * corpus_mod.MAX_NAME}
+    assert skipped == len(hidden)
+    assert aliased_values(members, 4) == frozenset({5})
+    assert aliased_values([(c.name, c.value) for c in corpus.constants], 4) == frozenset()  # the corpus alone: blind
+
+
+def test_a_name_longer_than_the_limit_is_counted_apart_never_dropped_silently():
+    """A member whose name is a C identifier longer than :data:`MAX_NAME` is a limit of this plugin: it is counted in
+    ``dropped`` (the caller says so), apart from one that is no C identifier at all (no name this plugin offers)."""
+    long_name = "L_" + "X" * corpus_mod.MAX_NAME
+    dropped = corpus_mod.Dropped()
+    assert not dropped
+    built, skipped = from_records("view", [(family(), [("E_A", 1), (long_name, 2), ("B$TWO", 3), (long_name, 1 << 70)])],
+                                  dropped=dropped)
+    assert [constant.name for constant in built.constants] == ["E_A"] and skipped == 3
+    assert dropped.long_names == 1 and dropped.families == [] and dropped  # the value out of range is no name
+    bad = corpus_mod.Dropped()
+    from_records("view", [(family("view:A", "A"), [("A_X", 1)]), (family("view:A", "B"), [("B_X", 1)]),
+                          (Family("view:C", "9C", "t", "any", False, "view"), [("C_X", 1)]), ("no pair",)],
+                 dropped=bad)
+    assert bad.long_names == 0 and len(bad.families) == 3
+    assert any("another family with the id view:A" in text for text in bad.families)

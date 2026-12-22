@@ -63,6 +63,7 @@ def _package() -> str:
 _PKG = _package()
 _defines = importlib.import_module(f"{_PKG}.core.defines")
 _corpus = importlib.import_module(f"{_PKG}.core.corpus")
+_context = importlib.import_module(f"{_PKG}.core.context")
 
 DEFAULT_BUDGET = 64 * 1024
 MAX_WINMD = 256 * 1024 * 1024
@@ -497,7 +498,8 @@ class MuslPreprocessor:
     def __init__(self, root: Path, arch: str, pointer: int, big_endian: bool) -> None:
         self.root = root
         self.arch = arch
-        self.table = _defines.MacroTable("LP64" if pointer == 8 else "ILP32")
+        self.table = _defines.MacroTable("LP64" if pointer == 8 else "ILP32",
+                                         char_signed=_context.char_signed("linux", arch))
         self.origin: Dict[str, str] = {}
         self.included: Set[Path] = set()
         self.stack: List[Path] = []

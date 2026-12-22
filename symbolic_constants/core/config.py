@@ -9,7 +9,7 @@ returns a warning.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
 from .errors import ParseError
@@ -90,15 +90,23 @@ def key(name: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Options:
-    """A validated snapshot of the settings."""
+    """A validated snapshot of the settings.
+
+    ``problems`` names the settings whose stored values could not be used as they are (their defaults were
+    taken instead, or for a number out of range the nearest limit), so each command can say so; it takes no
+    part in comparisons.
+    """
 
     bundled_sets: str = "auto"
     type_libraries: bool = True
     max_candidates: int = 300
     overwrite: bool = False
     show_report: bool = True
+    problems: Tuple[str, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.problems, tuple) or not all(isinstance(text, str) for text in self.problems):
+            raise ParseError("problems must be a tuple of texts")
         if self.bundled_sets not in BUNDLED_SETS:
             raise ParseError(f"unknown bundled set {self.bundled_sets!r}")
         for name in ("type_libraries", "overwrite", "show_report"):

@@ -226,6 +226,50 @@ def test_state_from_json_fuzz():
     assert sum(o.startswith("State") for o in outcomes) >= 20
 
 
+#: ``(valid, invalid)`` choices for every stored field; the reader refuses each invalid one.
+_EQUATE_FIELDS = (
+    (("A", "HKEY_LOCAL_MACHINE", "N" * 128), ("", "bad name", "N" * 129, "9lives", 5)),
+    ((0, 1, -1, (1 << 64) - 1, -(1 << 63)), (1 << 64, -(1 << 63) - 1, True, "1")),
+    (("", "HKEY", "F" * 256), ("F" * 257, None, 5)),
+    (("HKEY_DEFINES_64", "ns::Keys", "E" * 256), ("", "Outer<" + "T" * 300 + ">::Keys", None)),
+    ((1, 2, 4, 8), (0, 3, 16, True)),
+    (("user", "view", "typelib", "header", "bundled"), ("elsewhere", None)),
+)
+_SITE_FIELDS = (
+    ((0, 0x401000, (1 << 64) - 1), (-1, 1 << 64, True, "0x10")),
+    ((0, 1, 0xFFFFFFFF), (-1, 1 << 32, False)),
+    ((0, -1, (1 << 64) - 1, -(1 << 63)), (1 << 64, None)),
+    (("x86_64", "a" * 256), ("a" * 257, None)),
+    ((0, 12, 255), (256, -1, True)),
+    (("", "t" * 36, "t" * 256), ("t" * 257, None)),
+)
+
+
+def _fields(rng: random.Random, table: Sequence) -> List[object]:
+    return [rng.choice(valid) if rng.random() < 0.8 else rng.choice(invalid) for valid, invalid in table]
+
+
+def test_the_state_writer_never_records_what_its_reader_refuses():
+    """Whatever with_applied, with_sites, touch_family and with_headers accept, from_json reads back."""
+    rng = random.Random(23)
+    written = refused = 0
+    for _ in range(ITERATIONS):
+        equate = Equate(*_fields(rng, _EQUATE_FIELDS))
+        sites = [Site(*_fields(rng, _SITE_FIELDS)) for _ in range(rng.randint(0, 2))]
+        try:
+            state = State(0x1000).with_applied(equate, sites).touch_family(rng.choice(("", "HKEY", "F" * 257)))
+            if rng.random() < 0.5:
+                state = state.with_sites(equate.key, [Site(*_fields(rng, _SITE_FIELDS))])
+            if rng.random() < 0.3:
+                state = state.with_headers([rng.choice(("A_DEFINES_32", "H" * 256, "H" * 257))])
+        except ParseError:
+            refused += 1
+            continue
+        written += 1
+        assert State.from_json(state.stored_json()) == state
+    assert written >= 50 and refused >= 1000
+
+
 # --------------------------------------------------------------------------- JSON
 
 
@@ -494,7 +538,9 @@ def test_from_records_fuzz():
 
 
 NAME_PARTS = ("_DEFINES_", "8", "16", "32", "64", "_", "2", "16", "17", "0", "HKEY", "::", "ns", " ", "é", "x" * 70,
-              "__imp_", "_imp__", "j_", "@", "12", "A", "W", "RegOpenKeyEx", "socket", "\x00")
+              "__imp_", "_imp__", "j_", "@", "12", "A", "W", "RegOpenKeyEx", "socket", "\x00",
+              # digits str.isdigit() accepts but int() refuses or reads as another number, and too many digits
+              "²", "①", "١", "٢", "２", "9" * 5000)
 
 
 VALID_NAMES = ("HKEY_DEFINES_64", "HKEY_DEFINES_64_2", "WM_DEFINES_32_16", "ns::FOO_DEFINES_32", "__imp_RegOpenKeyExW",
@@ -511,10 +557,12 @@ def test_type_and_callee_names_fuzz():
             text = mutate(rng, rng.choice(VALID_NAMES).encode()).decode("utf-8", "replace")
         else:
             text = rng.choice(VALID_NAMES)
-        stem = stem_of(text)
+        stem = stem_of(text)  # never raises, whatever the digits
         if stem is not None:
             stems += 1
             assert stem and text.startswith(stem) and "_DEFINES_" in text
+            index = text.rpartition("_DEFINES_")[2].partition("_")[2]
+            assert not index or (index.isascii() and index.isdigit() and len(index) <= 2)
         family = sanitize_family(stem or text)
         assert is_identifier(family, 64)
         callee = normalize_callee(text)

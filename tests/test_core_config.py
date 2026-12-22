@@ -72,3 +72,10 @@ def test_warnings_show_bad_values_briefly():
     assert options == Options() and len(warnings) == 3
     assert all(len(warning) < 200 for warning in warnings)
     assert any("<Unprintable>" in warning for warning in warnings) and any("..." in warning for warning in warnings)
+
+
+def test_problems_are_texts_and_take_no_part_in_comparisons():
+    assert Options(problems=("a setting could not be used as stored: x",)) == Options()
+    for bad in (["x"], ("x", 1), "x"):
+        with pytest.raises(ParseError, match="problems must be a tuple of texts"):
+            Options(problems=bad)

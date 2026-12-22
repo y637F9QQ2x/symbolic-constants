@@ -7,9 +7,21 @@ Module-level lists record what the plugin did; ``reset()`` clears every piece
 of shared state between tests.
 
 The view keeps integer display overrides per function, architecture,
-address, value and operand, user types with stable type ids, imported type
-library types and metadata; ``undoable_transaction`` reverts all of them
-when an exception leaves it, as Binary Ninja does.
+address, value and operand, user types with stable type ids (a rename keeps
+the id), imported type library types and metadata; ``revert_undo_actions``
+reverts the types and the displays changed since ``begin_undo_actions``, as
+Binary Ninja does, and leaves the stored metadata as it is (Binary Ninja's
+core keeps no undo action for metadata); ``undoable_transaction`` is made of
+those calls, as Binary Ninja 6.0's is.
+
+As in Binary Ninja, the view hands out a new ``Function`` object each time
+it lists functions (``bv.functions``, ``get_functions_containing``, a basic
+block's ``function``); two of them are equal when they wrap the same
+function (by handle), never because they are the same object.  An
+enumeration keeps the member values it was given and converts them to its
+width and signedness when they are read (``convert_integer``); a copy made
+with ``mutable_copy`` and ``append`` keeps the stored values of the members
+it had.
 """
 
 from __future__ import annotations
@@ -560,6 +572,44 @@ class StructureType(Type):
         super().__init__(width, f"struct {name}")
 
 
+def _parse_members(members: Any) -> List[Tuple[str, Optional[int]]]:
+    """Members as Binary Ninja's ``_add_members`` takes them: each stored as a uint64 (None: auto-numbered)."""
+    parsed: List[Tuple[str, Optional[int]]] = []
+    for member in members:
+        if isinstance(member, tuple):
+            name, value = member
+        elif isinstance(member, EnumerationMember):
+            name, value = member.name, member.value
+        elif isinstance(member, str):
+            name, value = member, None
+        else:
+            raise ValueError(f"Member type {member} not supported")
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or not -(1 << 63) <= value < (1 << 64):
+                raise OverflowError(f"enumeration value {value!r} does not fit a uint64")
+            value &= (1 << 64) - 1
+        parsed.append((str(name), value))
+    return parsed
+
+
+def _converted_members(stored: Sequence[Tuple[str, Optional[int]]], width: int,
+                       signed: bool) -> List[EnumerationMember]:
+    """As Binary Ninja reads them: values converted to the width (``convert_integer``), None for auto-numbered."""
+    if width not in (1, 2, 4, 8):
+        raise ValueError("Width must be 1, 2, 4, or 8 bytes")
+    result = []
+    bits = 8 * width
+    for name, value in stored:
+        if value is None:
+            result.append(EnumerationMember(name, None))
+            continue
+        value &= (1 << bits) - 1
+        if signed and value >> (bits - 1):
+            value -= 1 << bits
+        result.append(EnumerationMember(name, value))
+    return result
+
+
 class EnumerationType(IntegerType):
     def __init__(self, members: List[Tuple[str, Optional[int]]], width: int, signed: bool) -> None:
         super().__init__(width, signed, "enum")
@@ -576,39 +626,44 @@ class EnumerationType(IntegerType):
             raise ValueError("One of the following parameters must not be None: (arch, width)")
         if width == 0:
             raise ValueError("enumeration width must not be 0")
-        parsed: List[Tuple[str, Optional[int]]] = []
-        for member in members:
-            if isinstance(member, tuple):
-                name, value = member
-            elif isinstance(member, EnumerationMember):
-                name, value = member.name, member.value
-            elif isinstance(member, str):
-                name, value = member, None
-            else:
-                raise ValueError(f"Member type {member} not supported")
-            if value is not None:
-                if isinstance(value, bool) or not isinstance(value, int) or not -(1 << 63) <= value < (1 << 64):
-                    raise OverflowError(f"enumeration value {value!r} does not fit a uint64")
-                value &= (1 << 64) - 1
-            parsed.append((str(name), value))
-        return cls(parsed, final, bool(sign))
+        return cls(_parse_members(members), final, bool(sign))
 
     @property
     def members(self) -> List[EnumerationMember]:
         """As Binary Ninja's: values converted to the width (``convert_integer``), None for auto-numbered ones."""
-        if self.width not in (1, 2, 4, 8):
-            raise ValueError("Width must be 1, 2, 4, or 8 bytes")
-        result = []
-        bits = 8 * self.width
-        for name, value in self._members:
-            if value is None:
-                result.append(EnumerationMember(name, None))
-                continue
-            value &= (1 << bits) - 1
-            if self.signed and value >> (bits - 1):
-                value -= 1 << bits
-            result.append(EnumerationMember(name, value))
-        return result
+        return _converted_members(self._members, self.width, self.signed)
+
+    def mutable_copy(self) -> "EnumerationBuilder":
+        """A builder holding this enumeration's members as stored (the core copies them, never converted)."""
+        return EnumerationBuilder(list(self._members), self._width, self.signed)
+
+
+class EnumerationBuilder:
+    """Like ``types.EnumerationBuilder``: ``append`` adds a member on the core side, ``immutable_copy`` builds
+    the enumeration with every member value as stored."""
+
+    def __init__(self, members: List[Tuple[str, Optional[int]]], width: int, signed: bool) -> None:
+        self._members = list(members)
+        self._width = width
+        self.signed = signed
+
+    @property
+    def width(self) -> int:
+        return self._width
+
+    @property
+    def members(self) -> List[EnumerationMember]:
+        return _converted_members(self._members, self._width, self.signed)
+
+    def append(self, name: str, value: Optional[int] = None) -> "EnumerationBuilder":
+        self._members.extend(_parse_members([EnumerationMember(name, value)]))
+        return self
+
+    def immutable_copy(self) -> EnumerationType:
+        return EnumerationType(list(self._members), self._width, self.signed)
+
+    def mutable_copy(self) -> "EnumerationBuilder":
+        return self
 
 
 class NamedTypeReferenceType(Type):
@@ -675,10 +730,15 @@ class DisassemblyTextLine:
 
 
 class HighLevelILInstruction:
-    """An HLIL expression: ``operation``, ``operands`` (instructions and values), ``lines`` and ``parent``."""
+    """An HLIL expression: ``operation``, ``operands`` (instructions and values), ``lines`` and ``parent``.
+
+    Equality and hashing are Binary Ninja's: by the IL function and the expression index (they read both, so they
+    can fail as those reads can; the plugin compares no IL object, and the fault tests record any use of them).
+    """
 
     def __init__(self, operation: HighLevelILOperation, operands: Sequence[Any] = (), address: int = 0,
-                 size: int = 0, constant: Optional[int] = None, lines: Sequence[DisassemblyTextLine] = ()) -> None:
+                 size: int = 0, constant: Optional[int] = None, lines: Sequence[DisassemblyTextLine] = (),
+                 function: Any = None) -> None:
         self.operation = operation
         self._operands = list(operands)
         self.address = address
@@ -686,6 +746,7 @@ class HighLevelILInstruction:
         self.size = size
         self._constant = constant
         self._lines = list(lines)
+        self._function = function
         self._parent: Optional[HighLevelILInstruction] = None
         for operand in self._operands:
             if isinstance(operand, HighLevelILInstruction):
@@ -698,6 +759,19 @@ class HighLevelILInstruction:
     @property
     def operands(self) -> List[Any]:
         return list(self._operands)
+
+    @property
+    def function(self) -> Any:
+        """The High Level IL function of the expression (a stand-in; None when a test built it without one)."""
+        return self._function
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, HighLevelILInstruction):
+            return NotImplemented
+        return self.function == other.function and self.expr_index == other.expr_index
+
+    def __hash__(self) -> int:
+        return hash((self.function, self.expr_index))
 
     @property
     def parent(self) -> Optional["HighLevelILInstruction"]:
@@ -758,6 +832,12 @@ class Architecture:
     def __repr__(self) -> str:
         return f"<arch: {self.name}>"
 
+    def __hash__(self) -> int:
+        """By the name (Binary Ninja hashes the handle, one per architecture): a function's hash reads it, and a hash
+        that changed from one view of a test to the next would change how often Python's dictionaries compare two
+        functions of one start (so the n-th access of their equality would be another one)."""
+        return hash(object.__getattribute__(self, "name"))
+
 
 class Platform:
     def __init__(self, name: str, arch: Optional[Architecture] = None) -> None:
@@ -801,14 +881,21 @@ class FileMetadata:
         return self._session_id
 
 
-class Function:
-    """A function: ``lines`` are ``(address, tokens, length)``; LLIL with HLIL per address (test setup)."""
+class FunctionState:
+    """What one function of the view holds (the "core" function): every ``Function`` wrapper of it shares it.
+
+    ``lines`` are ``(address, tokens, length)``; LLIL with HLIL per address (test setup).
+    """
 
     def __init__(self, view: "BinaryView", start: int, arch: Optional[Architecture] = None,
-                 lines: Sequence[Tuple[int, List[InstructionTextToken], int]] = ()) -> None:
+                 lines: Sequence[Tuple[int, List[InstructionTextToken], int]] = (), platform: Any = None) -> None:
         self._view = view
         self._start = start
         self._arch = arch
+        self._platform = platform
+        #: What the view files this function's displays under with the architecture (its start; Binary Ninja keeps
+        #: one function per platform at a start, each with its own displays, so a second one gets another key).
+        self.display_start: int = start
         self._lines = list(lines)
         self.llil_at: Dict[int, LowLevelILInstruction] = {}
         #: Further LLIL instructions an address lifts to (test setup); ``get_llils_at`` lists them after ``llil_at``.
@@ -816,59 +903,96 @@ class Function:
         self.llil_error: Optional[Exception] = None
         self.display_error: Optional[Exception] = None
 
+
+class Function:
+    """A wrapper of one function, as Binary Ninja's: the view makes a new one whenever it lists functions.
+
+    Two wrappers of one function are equal (Binary Ninja compares their handles) and hash alike: by the start and
+    the architecture, read through the properties as Binary Ninja's hash reads ``self.start``, ``self.arch`` and
+    ``self.platform`` (so a function whose start or architecture cannot be read cannot be hashed either); test code
+    reads and sets the function's state (``llil_at``, ``display_error``...) through any wrapper.
+    """
+
+    def __init__(self, view: Any = None, handle: Any = None) -> None:
+        object.__setattr__(self, "_core", handle)
+
+    def __getattr__(self, name: str) -> Any:  # the function's state, through any wrapper
+        return getattr(object.__getattribute__(self, "_core"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_core"), name, value)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Function):
+            return NotImplemented
+        return object.__getattribute__(self, "_core") is object.__getattribute__(other, "_core")
+
+    def __ne__(self, other: object) -> bool:
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
+
+    def __hash__(self) -> int:
+        return hash((self.start, self.arch))
+
     @property
     def view(self) -> "BinaryView":
-        return self._view
+        return self._core._view
 
     @property
     def start(self) -> int:
-        return self._start
+        return self._core._start
 
     @property
     def arch(self) -> Architecture:
-        return self._arch if self._arch is not None else self._view.arch
+        core = self._core
+        return core._arch if core._arch is not None else core._view.arch
 
     @property
     def address_ranges(self) -> List[AddressRange]:
-        if not self._lines:
-            return [AddressRange(self._start, self._start + 1)]
-        end = max(address + length for address, _tokens, length in self._lines)
-        return [AddressRange(min(self._start, self._lines[0][0]), end)]
+        core = self._core
+        if not core._lines:
+            return [AddressRange(core._start, core._start + 1)]
+        end = max(address + length for address, _tokens, length in core._lines)
+        return [AddressRange(min(core._start, core._lines[0][0]), end)]
 
     @property
     def instructions(self) -> Iterator[Tuple[List[InstructionTextToken], int]]:
-        for address, tokens, _length in self._lines:
+        for address, tokens, _length in self._core._lines:
             yield tokens, address
 
     def contains(self, addr: int) -> bool:
         return any(r.start <= addr < r.end for r in self.address_ranges)
 
     def get_llil_at(self, addr: int, arch: Optional[Architecture] = None) -> Optional[LowLevelILInstruction]:
-        if self.llil_error is not None:
-            raise self.llil_error
-        return self.llil_at.get(addr)
+        core = self._core
+        if core.llil_error is not None:
+            raise core.llil_error
+        return core.llil_at.get(addr)
 
     def get_llils_at(self, addr: int, arch: Optional[Architecture] = None) -> List[LowLevelILInstruction]:
-        if self.llil_error is not None:
-            raise self.llil_error
-        first = [self.llil_at[addr]] if addr in self.llil_at else []
-        return first + list(self.more_llils.get(addr, []))
+        core = self._core
+        if core.llil_error is not None:
+            raise core.llil_error
+        first = [core.llil_at[addr]] if addr in core.llil_at else []
+        return first + list(core.more_llils.get(addr, []))
 
     def _display_key(self, instr_addr: int, value: int, operand: int, arch: Optional[Architecture]) -> tuple:
         arch = arch if arch is not None else self.arch
-        return (self._start, arch.name, instr_addr, value, operand)
+        return (self._core.display_start, arch.name, instr_addr, value, operand)
 
     def get_int_display_type_and_typeid(self, instr_addr: int, value: int, operand: int,
                                         arch: Optional[Architecture] = None) -> Tuple[IntegerDisplayType, str]:
-        if self.display_error is not None:
-            raise self.display_error
-        found = self._view._displays.get(self._display_key(instr_addr, value, operand, arch))
+        core = self._core
+        if core.display_error is not None:
+            raise core.display_error
+        found = core._view._displays.get(self._display_key(instr_addr, value, operand, arch))
         if found is None:
             return IntegerDisplayType.DefaultIntegerDisplayType, ""
         return found
 
     def set_int_display_type(self, instr_addr: int, value: int, operand: int, display_type: IntegerDisplayType,
                              arch: Optional[Architecture] = None, enum_display_typeid: Optional[str] = None) -> None:
+        view = self._core._view
         if isinstance(display_type, str):
             display_type = IntegerDisplayType[display_type]
         if not isinstance(display_type, int) or not 0 <= int(display_type) <= 0xFF:
@@ -877,17 +1001,33 @@ class Function:
             raise OverflowError("value and operand must fit the core's unsigned types")
         key = self._display_key(instr_addr, value, operand, arch)
         if display_type == IntegerDisplayType.EnumerationDisplayType:
-            found = self._view.get_type_by_id(enum_display_typeid or "")
+            found = view.get_type_by_id(enum_display_typeid or "")
             if not isinstance(found, EnumerationType):
                 raise ValueError(f"enum_display_typeid {enum_display_typeid!r} is not an enumeration type id")
-        self._view.mutations.append(("display", key, int(display_type), enum_display_typeid))
+        view.mutations.append(("display", key, int(display_type), enum_display_typeid))
         if display_type == IntegerDisplayType.DefaultIntegerDisplayType:
-            self._view._displays.pop(key, None)
+            view._displays.pop(key, None)
         else:
-            self._view._displays[key] = (display_type, enum_display_typeid or "")
+            view._displays[key] = (display_type, enum_display_typeid or "")
 
     def __repr__(self) -> str:
-        return f"<func: {self._start:#x}>"
+        return f"<func: {self._core._start:#x}>"
+
+
+class BasicBlock:
+    """A basic block of one function at an address (only what the plugin reads: ``function`` and ``start``)."""
+
+    def __init__(self, handle: Any, view: Any = None) -> None:
+        self._function = handle
+        self._view = view
+
+    @property
+    def function(self) -> Optional[Function]:
+        return self._function
+
+    @property
+    def start(self) -> int:
+        return self._function.start
 
 
 # --------------------------------------------------------------------------- binary view
@@ -947,6 +1087,11 @@ class TypeMapping(collections.abc.Mapping):
         return self._all().items()
 
 
+def _function_order(key: Any) -> tuple:
+    """The order the view lists its functions in: by start (a second function at a start after the first)."""
+    return (key[0], 1, str(key[1])) if isinstance(key, tuple) else (key, 0, "")
+
+
 class _SessionData(dict):
     """``bv.session_data`` (a dict subclass in Binary Ninja too)."""
 
@@ -962,7 +1107,8 @@ class BinaryView:
         self.platform = platform
         self.file = FileMetadata(filename)
         self.image_base = start
-        self._functions: Dict[int, Function] = {}
+        #: start -> the function's state (or a test's stand-in object, handed out as it is)
+        self._functions: Dict[int, Any] = {}
         self._symbols: Dict[int, CoreSymbol] = {}
         self._metadata: Dict[str, Any] = {}
         self.user_types: Dict[QualifiedName, Type] = {}
@@ -981,13 +1127,13 @@ class BinaryView:
         self.libraries_error: Optional[Exception] = None
         self.import_none = False
 
-    # -- snapshots for undo
+    # -- snapshots for undo: as in Binary Ninja's core, an undo step holds the types and the integer displays, never
+    # the stored metadata (the core registers no undo action for metadata), so a revert leaves the metadata as it is
     def _snapshot(self) -> tuple:
-        return (dict(self.user_types), dict(self._library_types), dict(self._type_ids), dict(self._displays),
-                json.loads(json.dumps(self._metadata)))
+        return (dict(self.user_types), dict(self._library_types), dict(self._type_ids), dict(self._displays))
 
     def _restore(self, snap: tuple) -> None:
-        self.user_types, self._library_types, self._type_ids, self._displays, self._metadata = snap
+        self.user_types, self._library_types, self._type_ids, self._displays = snap
         self.reverted += 1
 
     @property
@@ -1013,19 +1159,36 @@ class BinaryView:
         return bytes(self._data[lo:hi]) if hi > lo and addr >= self._start else b""
 
     # -- functions and symbols
+    def _wrap(self, entry: Any) -> Any:
+        """A new wrapper of a function (a test's stand-in object is handed out as it is)."""
+        return Function(self, entry) if isinstance(entry, FunctionState) else entry
+
     @property
     def functions(self) -> List[Function]:
-        return [self._functions[a] for a in sorted(self._functions)]
+        return [self._wrap(self._functions[a]) for a in sorted(self._functions, key=_function_order)]
 
     def add_fake_function(self, start: int, arch: Optional[Architecture] = None,
-                          lines: Sequence[Tuple[int, List[InstructionTextToken], int]] = ()) -> Function:
-        """Test helper (not part of the real API): a function found by analysis."""
-        func = Function(self, start, arch, lines)
-        self._functions[start] = func
-        return func
+                          lines: Sequence[Tuple[int, List[InstructionTextToken], int]] = (),
+                          platform: Any = None) -> Function:
+        """Test helper (not part of the real API): a function found by analysis (a wrapper of it is returned).
+
+        With ``platform``, the function is one more at a start that holds a function already (Binary Ninja keeps
+        one function per platform at a start): it gets its own displays.
+        """
+        state = FunctionState(self, start, arch, lines, platform)
+        if platform is None:
+            self._functions[start] = state
+        else:
+            state.display_start = start + (len(self._functions) + 1) * (1 << 64)
+            self._functions[(start, getattr(platform, "name", str(platform)))] = state
+        return Function(self, state)
 
     def get_functions_containing(self, addr: int, plat: Optional[Platform] = None) -> List[Function]:
         return [f for f in self.functions if f.contains(addr)]
+
+    def get_basic_blocks_at(self, addr: int) -> List[BasicBlock]:
+        """One basic block for each function that holds ``addr`` (each with a new wrapper of its function)."""
+        return [BasicBlock(f, self) for f in self.functions if f.contains(addr)]
 
     def add_symbol(self, addr: int, name: str) -> None:
         """Test helper: a symbol at ``addr``."""
@@ -1092,6 +1255,16 @@ class BinaryView:
                 return QualifiedName(name)
         return None
 
+    def rename_type(self, old_name: Any, new_name: Any) -> None:
+        """As Binary Ninja's: the type keeps its type id (displays that show it keep showing it)."""
+        old, new = QualifiedName(old_name), QualifiedName(new_name)
+        for table in (self.user_types, self._library_types):
+            if old in table:
+                table[new] = table.pop(old)
+        if old in self._type_ids:
+            self._type_ids[new] = self._type_ids.pop(old)
+        self.mutations.append(("rename", str(old), str(new)))
+
     def import_library_type(self, name: str, lib: Optional[TypeLibrary] = None) -> Optional[Type]:
         libraries = [lib] if lib is not None else self._libraries
         for library in libraries:
@@ -1123,19 +1296,37 @@ class BinaryView:
             raise KeyError(key)
         return self._metadata[key]
 
+    def get_metadata(self, key: str, default: Any = None) -> Any:
+        """As Binary Ninja's: ``default`` only when nothing is stored under ``key``."""
+        if self.metadata_error is not None:
+            raise self.metadata_error
+        if key not in self._metadata:
+            return default
+        return self._metadata[key]
+
     def remove_metadata(self, key: str) -> None:
         self._metadata.pop(key, None)
 
+    @property
+    def metadata(self) -> Dict[str, Any]:
+        """As Binary Ninja's: every key stored in the view with its value, read through another call of the core
+        (``BNBinaryViewGetMetadata``) than ``get_metadata`` (``BNBinaryViewQueryMetadata``)."""
+        if self.metadata_error is not None:
+            raise self.metadata_error
+        return json.loads(json.dumps(self._metadata))
+
     # -- undo (an exception inside a transaction reverts it, as in Binary Ninja)
     @contextmanager
-    def undoable_transaction(self) -> Iterator[None]:
-        snap = self._snapshot()
+    def undoable_transaction(self) -> Iterator[str]:
+        """As Binary Ninja 6.0's (``FileMetadata.undoable_transaction``): the view's own begin, commit and revert
+        calls, so each of them is the call it is (a hook on one of them faults the transaction too)."""
+        state = self.begin_undo_actions(False)
         try:
-            yield
+            yield state
+            self.commit_undo_actions(state)
         except Exception:
-            self._restore(snap)
+            self.revert_undo_actions(state)
             raise
-        self.undo_groups += 1
 
     def begin_undo_actions(self, anonymous_allowed: bool = True) -> str:
         self._snapshots.append(self._snapshot())

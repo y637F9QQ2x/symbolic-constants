@@ -31,8 +31,8 @@ CORE_FILES = _python_files(os.path.join(PACKAGE, "core"))
 TEST_FILES = _python_files(os.path.join(ROOT, "tests"))
 TOOL_FILES = _python_files(os.path.join(ROOT, "tools"))
 BN_FILES = {os.path.join(PACKAGE, name) for name in ("bn_adapter.py", "plugin.py")}
-CORE_MODULES = ("bytereader", "config", "context", "corpus", "defines", "enumplan", "errors", "jsonio", "rank",
-                "report", "sites", "state", "values")
+CORE_MODULES = ("bytereader", "config", "context", "corpus", "counts", "defines", "enumplan", "errors", "jsonio",
+                "policy", "rank", "reads", "report", "sites", "state", "values")
 
 
 def _rel(path: str) -> str:
@@ -492,3 +492,291 @@ def test_the_fake_api_is_the_one_under_test():
 
     assert getattr(binaryninja, "FAKE", False)
     assert os.path.abspath(binaryninja.__file__).startswith(os.path.join(ROOT, "tests", "fake_binaryninja"))
+
+
+# --------------------------------------------------------------------------- one place for each of the three properties
+
+ADAPTER = os.path.join(PACKAGE, "bn_adapter.py")
+PLUGIN = os.path.join(PACKAGE, "plugin.py")
+
+
+def _scoped(tree: ast.AST) -> list:
+    """Every node of ``tree`` with the dotted name of the class or function it is in."""
+    found = []
+
+    def walk(node: ast.AST, scope: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner = scope
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                inner = f"{scope}.{child.name}" if scope else child.name
+            found.append((child, inner))
+            walk(child, inner)
+
+    walk(tree, "")
+    return found
+
+
+def _broad(handler: ast.ExceptHandler) -> bool:
+    kinds = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any(kind is None or (isinstance(kind, ast.Name) and kind.id in ("Exception", "BaseException"))
+               for kind in kinds)
+
+
+#: The handlers that catch every exception, and why: the log (it never raises: when the log itself fails there is
+#: nowhere left to say it, and every failure handler reports through it), the command-level failure handlers (they
+#: report the failure and never let it escape), a launch that releases its guard and raises again, the validity
+#: check of a menu entry (a check that fails hides the command), and the undo group and the writer of the stored
+#: documents, which revert and put back what a failed command changed and raise again (see RERAISING).
+BROAD_HANDLERS = {
+    ("bn_adapter.py", "log"), ("plugin.py", "_launch"), ("plugin.py", "_Task.run"),
+    ("plugin.py", "_safe.wrapper"), ("plugin.py", "_safe_check.wrapper"), ("bn_adapter.py", "undo_group"),
+    ("bn_adapter.py", "_write_stored"),
+}
+#: The broad handlers that end by raising again (the exception, or a refusal that replaces it), never swallowing it.
+RERAISING = {("plugin.py", "_launch"), ("bn_adapter.py", "undo_group"), ("bn_adapter.py", "_write_stored")}
+
+
+def test_only_the_probe_and_the_failure_handlers_catch_every_exception():
+    """A read of Binary Ninja that fails becomes an unreadable answer in one place, ``Probe.__exit__`` (a side
+    change that fails is noted in ``Guard.__exit__``); no other code catches every exception, so no call site
+    decides on its own what a failure means."""
+    seen = set()
+    for path in (ADAPTER, PLUGIN):
+        for node, scope in _scoped(_tree(path)):
+            if isinstance(node, ast.ExceptHandler) and _broad(node):
+                where = (os.path.basename(path), scope)
+                assert where in BROAD_HANDLERS, where
+                seen.add(where)
+    assert seen == BROAD_HANDLERS
+    for path in (ADAPTER, PLUGIN):
+        for node, scope in _scoped(_tree(path)):
+            if (os.path.basename(path), scope) in RERAISING and isinstance(node, ast.ExceptHandler) and _broad(node):
+                assert isinstance(node.body[-1], ast.Raise) and node.body[-1].exc is None, scope  # it raises again
+    exits = {scope for node, scope in _scoped(_tree(ADAPTER)) if isinstance(node, ast.FunctionDef) and
+             node.name == "__exit__"}
+    assert exits == {"Probe.__exit__", "Guard.__exit__"}
+
+
+def test_every_refusal_names_its_cause_apart_from_what_it_led_to():
+    """A refusal's message says what happened and what it led to ("nothing was changed", "the import was undone"); the
+    cause alone (``CommandRefused.why``) is passed beside it, at every place a refusal is made, so the undo group of a
+    command whose changes could not all be undone says what happened and which changes stay, and never repeats a
+    "nothing was changed" that is no longer true (``bn_adapter._UndoState.roll_back``)."""
+    made = []
+    for path in (ADAPTER, PLUGIN):
+        for node, scope in _scoped(_tree(path)):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "CommandRefused":
+                made.append((os.path.basename(path), scope, node.lineno))
+                assert len(node.args) + len(node.keywords) == 2, (scope, node.lineno)
+    assert len(made) >= 20  # every refusal of the adapter is checked here
+
+
+def _literal(node: ast.AST) -> bool:
+    return isinstance(node, (ast.Constant, ast.List, ast.Dict, ast.Tuple, ast.Set))
+
+
+def test_the_adapter_never_answers_a_failure_with_a_made_up_value():
+    """No except clause of the adapter returns a value it makes up (None, "", 0, an empty list): an unknown is an
+    unreadable read, a problem line or a raise, never a value that could be a real answer."""
+    for node, scope in _scoped(_tree(ADAPTER)):
+        if isinstance(node, ast.ExceptHandler):
+            for inner in ast.walk(node):
+                assert not (isinstance(inner, ast.Return) and (inner.value is None or _literal(inner.value))), (
+                    scope, inner.lineno)
+
+
+def test_at_least_is_written_by_render_alone():
+    """Whether a number reads as exact is decided in one place: only ``report.render`` formats "at least N"."""
+    writers = []
+    for path in PACKAGE_FILES:
+        for node, scope in _scoped(_tree(path)):
+            if isinstance(node, ast.JoinedStr) and any(
+                    isinstance(part, ast.Constant) and isinstance(part.value, str) and "at least" in part.value
+                    for part in ast.walk(node)):
+                writers.append((_rel(path), scope))
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)) and isinstance(
+                    node.left, ast.Constant) and isinstance(node.left.value, str) and "at least" in node.left.value:
+                writers.append((_rel(path), scope))
+    assert writers == [("symbolic_constants/core/report.py", "render")]
+
+
+#: The calls that change the view, and the functions that make them, each carrying out a decision of
+#: ``core.policy`` inside the command's undo group (or, for the discard, after the user agreed to it).
+VIEW_CHANGES = {"set_int_display_type", "define_user_type", "define_user_types", "import_library_type",
+                "store_metadata", "remove_metadata"}
+WRITERS = {"_write_display", "define_enums", "import_library_enum", "_put"}
+
+
+def test_the_view_is_changed_by_the_writers_alone():
+    for path in (ADAPTER, PLUGIN):
+        for node, scope in _scoped(_tree(path)):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and \
+                    node.func.attr in VIEW_CHANGES:
+                assert os.path.basename(path) == "bn_adapter.py" and scope in WRITERS, (scope, node.lineno)
+
+
+#: Names that hold Binary Ninja objects in the adapter and the plugin.
+BN_OBJECTS = {"bv", "function", "type_obj", "raw", "expr", "node", "llil", "hlil", "library", "lib", "member",
+              "dest", "call", "param", "imported", "platform", "symbol", "text_line", "mapping", "settings", "arch",
+              "builder", "block"}
+#: Further names that hold Binary Ninja objects where they are compared, hashed or iterated (the implicit uses).
+IMPLICIT_OBJECTS = BN_OBJECTS | {"raw_tokens", "root", "owner", "calls"}
+#: The attributes of the plugin's own objects that hold a Binary Ninja object (``facts.function``, ``hlil.expr``),
+#: except on the names of the record's sites, whose ``function`` is a start.
+BN_ATTRIBUTES = {"function", "expr", "type_obj"}
+SITE_NAMES = {"site", "earlier", "legacy", "now", "part", "recorded", "kept_site"}
+#: Functions that read Binary Ninja outside a probe of their own: every caller reads them inside one (a failure
+#: there raises, and the caller's probe makes the answer unreadable), or they are the writers.
+READ_BY_CALLERS = {"_raw_members", "_member_pairs", "_view_types", "_function_lines", "_register_settings",
+                   "_tokens_and_cut", "_components"}
+#: Builtins that call a method of their argument (``__hash__``, ``__eq__``, ``__len__``, ``__iter__``...): on an
+#: object of Binary Ninja, each is a read of it like an attribute read.
+DUNDER_BUILTINS = {"hash", "len", "iter", "next", "list", "tuple", "set", "frozenset", "sorted", "bool", "str",
+                   "repr", "int", "float", "min", "max", "sum", "any", "all", "dict", "enumerate", "zip",
+                   "reversed", "sum", "format"}
+#: Methods of a container that hash their argument and compare it with what the container holds.
+HASHING_METHODS = {"get", "setdefault", "pop", "add", "discard", "remove", "index", "count", "__contains__"}
+
+
+def _is_probe(expression: ast.AST) -> bool:
+    if not isinstance(expression, ast.Call):
+        return False
+    func = expression.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    return name in ("Probe", "guard")
+
+
+def _root(node: ast.Attribute) -> str:
+    """The name an attribute chain starts from (an attribute of ``self.function`` counts as one of ``function``)."""
+    chain = []
+    while isinstance(node, ast.Attribute):
+        chain.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        return "function" if node.id == "self" and len(chain) > 1 and chain[-1] == "function" else node.id
+    return ""
+
+
+def _reads_outside_probes(tree: ast.AST) -> list:
+    """``(function, line, text)`` of each attribute read of a Binary Ninja object that no probe surrounds."""
+    found = []
+
+    def walk(node: ast.AST, scope: str, probed: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner, inside = scope, probed
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                inner = f"{scope}.{child.name}" if scope else child.name
+                inside = False  # a nested function runs when it is called, not inside the block around it
+            if isinstance(child, ast.With) and any(_is_probe(item.context_expr) for item in child.items):
+                for statement in child.body:
+                    walk(statement, inner, True)
+                continue
+            if isinstance(child, ast.Attribute) and isinstance(child.ctx, ast.Load):
+                if not inside and _root(child) in BN_OBJECTS and scope.split(".")[0] not in READ_BY_CALLERS and \
+                        scope.split(".")[0] not in WRITERS:
+                    found.append((scope, child.lineno, ast.unparse(child)))
+                continue  # the chain was judged as a whole
+            walk(child, inner, inside)
+
+    walk(tree, "", False)
+    return found
+
+
+def _is_bn(node: ast.AST) -> bool:
+    """Whether ``node`` is a Binary Ninja object of the adapter or the plugin: a name that holds one, an attribute
+    chain that starts from one, or an attribute of the plugin's own objects that holds one."""
+    if isinstance(node, ast.Name):
+        return node.id in IMPLICIT_OBJECTS
+    if isinstance(node, ast.Attribute):
+        return _root(node) in BN_OBJECTS or (node.attr in BN_ATTRIBUTES and _root(node) not in SITE_NAMES)
+    if isinstance(node, ast.Starred):
+        return _is_bn(node.value)
+    return False
+
+
+def _implicit_uses_outside_probes(tree: ast.AST) -> list:
+    """``(function, line, text)`` of each use of a Binary Ninja object that calls one of its methods without naming
+    it, outside every probe: a comparison (``==``, ``!=``, ``in``, ``not in``: Binary Ninja's ``__eq__`` reads the
+    object, an IL expression's its function and index), a builtin that calls a method of its argument (``hash``,
+    ``len``, ``iter``...), an item of a container keyed by one, or a container method that hashes it."""
+    found = []
+
+    def judge(node: ast.AST, scope: str) -> None:
+        text = ast.unparse(node)
+        if isinstance(node, ast.Compare) and any(isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn))
+                                                 for op in node.ops):
+            if any(_is_bn(part) for part in [node.left] + list(node.comparators)):
+                found.append((scope, node.lineno, text))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in DUNDER_BUILTINS:
+            if any(_is_bn(argument) for argument in node.args):
+                found.append((scope, node.lineno, text))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and \
+                node.func.attr in HASHING_METHODS and not _is_bn(node.func.value):
+            if node.args and _is_bn(node.args[0]):
+                found.append((scope, node.lineno, text))
+        elif isinstance(node, ast.Subscript) and _is_bn(node.slice) and not _is_bn(node.value):
+            found.append((scope, node.lineno, text))
+
+    def walk(node: ast.AST, scope: str, probed: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner, inside = scope, probed
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                inner = f"{scope}.{child.name}" if scope else child.name
+                inside = False  # a nested function runs when it is called, not inside the block around it
+            if isinstance(child, ast.With) and any(_is_probe(item.context_expr) for item in child.items):
+                for statement in child.body:
+                    walk(statement, inner, True)
+                continue
+            if not inside and scope.split(".")[0] not in READ_BY_CALLERS and scope.split(".")[0] not in WRITERS:
+                judge(child, inner if isinstance(child, (ast.FunctionDef, ast.ClassDef)) else scope)
+            walk(child, inner, inside)
+
+    walk(tree, "", False)
+    return found
+
+
+@pytest.mark.parametrize("path", [ADAPTER, PLUGIN], ids=_rel)
+def test_binary_ninja_objects_are_compared_and_hashed_inside_a_probe(path):
+    """A comparison, a hash or any other implicit call of a Binary Ninja object reads it as an attribute read does
+    (Binary Ninja's ``__eq__`` of a function compares handles, an IL expression's reads its function and index), so
+    it is made inside a probe too; the plugin tells IL expressions apart by the index read for them, never by
+    their equality."""
+    assert _implicit_uses_outside_probes(_tree(path)) == []
+
+
+def test_the_implicit_use_check_sees_a_comparison_a_hash_and_a_lookup_outside_a_probe():
+    snippet = "\n".join([
+        "def reader(node, calls, facts, index):",
+        "    with Probe('x') as probe:",
+        "        probe.value = node in calls",
+        "    if node not in calls:",
+        "        calls.append(node)",
+        "    seen = {hash(node)}",
+        "    known = index.get(facts.function)",
+        "    same = facts.function == other.function",
+        "    return index[node], node is calls[0], id(node)",
+    ])
+    assert [line for _scope, line, _text in _implicit_uses_outside_probes(ast.parse(snippet))] == [4, 6, 7, 8, 9]
+
+
+@pytest.mark.parametrize("path", [ADAPTER, PLUGIN], ids=_rel)
+def test_binary_ninja_is_read_inside_a_probe(path):
+    """Every attribute read of a Binary Ninja object is inside a ``Probe`` (or a ``guard`` for a side change), so a
+    failure is turned into an unreadable answer and said; the few helpers that read on behalf of a caller are
+    always called inside the caller's probe."""
+    assert _reads_outside_probes(_tree(path)) == []
+
+
+def test_the_probe_check_sees_a_read_outside_a_probe():
+    snippet = "\n".join([
+        "def reader(bv):",
+        "    with Probe('x') as probe:",
+        "        probe.value = bv.arch.name",
+        "    helper = lambda: bv.image_base",
+        "    return bv.platform, probe.read()",
+        "class Site:",
+        "    def key(self):",
+        "        return self.function.start, self.function",
+    ])
+    assert _reads_outside_probes(ast.parse(snippet)) == [("reader", 4, "bv.image_base"), ("reader", 5, "bv.platform"),
+                                                         ("Site.key", 8, "self.function.start")]

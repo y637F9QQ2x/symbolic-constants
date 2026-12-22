@@ -18,7 +18,7 @@ A member is ``[name, value]`` (every architecture) or ``[name, value,
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
@@ -30,6 +30,7 @@ from .values import fits, in_range, lookup_keys, matches, to_unsigned
 __all__ = [
     "ARCH_TAGS",
     "ArchSpec",
+    "Dropped",
     "FORMAT",
     "MAX_CONSTANTS",
     "MAX_FAMILIES",
@@ -237,7 +238,13 @@ def build(families: Iterable[Family], constants: Iterable[Constant], max_familie
 
 
 def merge(*corpora: Corpus) -> Corpus:
-    """One corpus with the families and constants of all of ``corpora`` (duplicates once)."""
+    """One corpus with the families and constants of all of ``corpora`` (duplicates once).
+
+    Every input is a corpus its producer already validated and capped (the
+    bundled one by :data:`MAX_FAMILIES`, the view's and the type libraries'
+    by :data:`MAX_SOURCE_FAMILIES` each), so the caps of the result are the
+    sums of the inputs: sources within their own caps always merge.
+    """
     families: List[Family] = []
     constants: List[Constant] = []
     for corpus in corpora:
@@ -245,22 +252,58 @@ def merge(*corpora: Corpus) -> Corpus:
             raise TypeError(f"merge needs Corpus objects, not {type(corpus).__name__}")
         families.extend(corpus.families.values())
         constants.extend(corpus.constants)
-    return build(families, constants, max_families=MAX_SOURCE_FAMILIES * 2, max_constants=MAX_SOURCE_CONSTANTS * 2)
+    return build(families, constants, max_families=len(families), max_constants=len(constants))
+
+
+@dataclass
+class Dropped:
+    """What :func:`from_records` left out of the names a source holds, for the caller to say so.
+
+    ``families`` holds a text for every family left out with its members (an invalid one, or another family under
+    an id already used); ``long_names`` counts the members whose name is a C identifier longer than
+    :data:`MAX_NAME` characters (a limit of this plugin: those names are real, so a list of the source's names is
+    not all there are).  A member whose name is no C identifier at all is no name this plugin offers, so it is
+    neither.
+    """
+
+    families: List[str] = field(default_factory=list)
+    long_names: int = 0
+
+    def __bool__(self) -> bool:
+        return bool(self.families or self.long_names)
+
+
+def _member_name(name: object) -> str:
+    """Why a member's name is not offered: ``""`` (it is), ``"long"`` (a C identifier longer than :data:`MAX_NAME`
+    characters) or ``"invalid"`` (no C identifier)."""
+    if not isinstance(name, str) or not name or _IDENTIFIER.fullmatch(name) is None:
+        return "invalid"
+    return "long" if len(name) > MAX_NAME else ""
 
 
 def from_records(source: str, records: Iterable[Tuple[Family, Iterable[Tuple[Any, Any]]]],
-                 max_families: int = MAX_SOURCE_FAMILIES, max_constants: int = MAX_SOURCE_CONSTANTS
-                 ) -> Tuple[Corpus, int]:
+                 max_families: int = MAX_SOURCE_FAMILIES, max_constants: int = MAX_SOURCE_CONSTANTS,
+                 dropped: Optional[Dropped] = None) -> Tuple[Corpus, int]:
     """A corpus from ``(family, [(name, value), ...])`` records of one ``source``.
 
     The records come from the view or a type library, which may hold
     anything, so one bad record never discards the others: a family that is
     not valid (its name is no C identifier, for example) is left out with
-    all its members, and so are members whose name is not a C identifier or
-    whose value is not a 64-bit int.  A family of another source is a
-    caller's mistake and raises :class:`ParseError`.  Returns the corpus and
-    the number of records left out (each invalid member, and each invalid
-    family together with its members).
+    all its members, and so are members whose name is not a C identifier of
+    at most :data:`MAX_NAME` characters or whose value is not a 64-bit int.
+    A family of another source is a caller's mistake and raises
+    :class:`ParseError`.  Returns the corpus and the number of records left
+    out (each member left out, and each invalid family together with its
+    members).  ``dropped`` (when given, see :class:`Dropped`) is told every
+    family left out with its members and every member name the length limit
+    left out, so a caller can say that the names of its source were not all
+    searched (a limit that drops data is never silent).
+
+    The corpus therefore holds the names that can be offered, not every
+    member: a decision that needs the whole member list of an enumeration
+    (whether another member holds a value, so the display could show that
+    one instead) must be taken on the records themselves, as
+    :func:`.enumplan.aliased_values` is.
     """
     if source not in SOURCES:
         raise ValueError(f"unknown source {source!r}")
@@ -274,17 +317,23 @@ def from_records(source: str, records: Iterable[Tuple[Family, Iterable[Tuple[Any
             members = list(members)
         except (TypeError, ValueError):
             skipped += 1
+            if dropped is not None:
+                dropped.families.append("a record that is no (family, members) pair")
             continue
         if isinstance(family, Family) and family.source != source:
             raise ParseError(f"family {str(family.id)[:64]!r} is not from source {source}")
         try:
             family = _check_family(family)
-        except ParseError:
+        except ParseError as exc:
             skipped += 1 + len(members)
+            if dropped is not None:
+                dropped.families.append(f"an invalid family ({exc.message})")
             continue
         known = seen.get(family.id)
         if known is not None and known != family:  # another family under the same id: keep the first
             skipped += 1 + len(members)
+            if dropped is not None:
+                dropped.families.append(f"another family with the id {family.id[:64]}")
             continue
         if known is None:
             seen[family.id] = family
@@ -297,8 +346,11 @@ def from_records(source: str, records: Iterable[Tuple[Family, Iterable[Tuple[Any
             except (TypeError, ValueError):
                 skipped += 1
                 continue
-            if not is_identifier(name) or not in_range(value):
+            unusable = _member_name(name)
+            if unusable or not in_range(value):
                 skipped += 1
+                if unusable == "long" and in_range(value) and dropped is not None:
+                    dropped.long_names += 1
                 continue
             constants.append(Constant(name, value, family.id))
             if len(constants) > max_constants:

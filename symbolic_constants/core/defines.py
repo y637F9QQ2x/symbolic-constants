@@ -5,7 +5,12 @@
 ``/* */`` comments (also across lines) and ``//`` comments outside string
 and character literals, and records every ``#define`` and ``#undef``.
 Conditionals (``#if``, ``#ifdef``...) are ignored: the first definition of
-a name wins and later different ones are counted as conflicts.
+a name wins and later different ones are counted as conflicts.  One lexer
+reads every physical line, also one whose logical line is not read (its code
+too long, or holding bytes that could not be decoded), so what a comment, a
+literal or a continuation of such a line opens or closes is known after it;
+the first bytes of a line that is not read tell which macro it may define,
+and that name's first definition is never taken from a later line.
 
 Every object-like macro is then expanded (function-like macros such as
 ``_HRESULT_TYPEDEF_``, ``CTL_CODE`` or ``MAKE_HRESULT`` included, with the
@@ -16,6 +21,17 @@ the data model (``LONG`` is a signed 32-bit int, ``ULONG_PTR`` and pointers
 are pointer-sized, ``long`` is 64-bit only under LP64).  So
 ``((HKEY)(ULONG_PTR)((LONG)0x80000002))`` is ``0xffffffff80000002`` for
 64-bit Windows and ``0x80000002`` for 32-bit targets.
+
+When what decides a value is not known for the target (the view's data
+model, or whether its plain ``char`` is signed, could not be read), the
+caller gives every possibility: each name is evaluated under each of them,
+and a value is kept only when they all agree; a name whose value depends on
+what is not known is skipped as :data:`UNDECIDED`.  So no value is written
+from a guess, and a header whose values do not depend on it imports as usual.
+
+A name defined again with another body is a conflict only when the later
+body gives another value (or is no object-like macro): ``#define A 1`` and
+``#define A 0x1`` agree.  Conflicts are counted per name.
 
 Everything is bounded: the file size, line length, line, definition,
 body, token, expansion and nesting counts, and the total expansion work.
@@ -30,16 +46,30 @@ skipped and counted under a reason; only an oversized input raises
 
 from __future__ import annotations
 
+import codecs
 import re
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Callable, Deque, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Deque, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .bytereader import ByteReader
+from .corpus import MAX_NAME
+from .counts import Count, count_of
 from .errors import AnalysisCancelled, LimitError, ParseError
 
 __all__ = [
+    "CAPPED_REASONS",
+    "EARLIER_UNREAD",
+    "LATER_UNKNOWN",
+    "QUIET_REASONS",
+    "SKIP_REASONS",
+    "SKIP_UNITS",
+    "UNDECODABLE",
+    "HeaderLine",
+    "header_lines",
+    "MAX_ALTERNATIVES",
     "MAX_BODY",
     "MAX_DEFINES",
     "MAX_DEPTH",
@@ -48,6 +78,7 @@ __all__ = [
     "MAX_FILE",
     "MAX_LINE",
     "MAX_LINES",
+    "UNDECIDED",
     "DefineSet",
     "MacroTable",
     "decode_header",
@@ -55,6 +86,7 @@ __all__ = [
     "logical_lines",
     "parse_defines",
     "sanitize_family",
+    "skip_unit",
 ]
 
 MAX_FILE = 16 * 1024 * 1024
@@ -68,6 +100,8 @@ MAX_EXPANDED = 4096
 MAX_DEPTH = 64
 MAX_FAMILIES = 4096
 MAX_EXAMPLES = 20
+#: Later definitions of one name that are kept to compare with the first one (more make the comparison unknown).
+MAX_ALTERNATIVES = 8
 #: Most significant digits of an integer literal (2**64 has 64 binary digits, fewer in any other base).
 MAX_LITERAL_DIGITS = 64
 #: Total macro-expansion work one header may take before the remaining names are skipped.
@@ -85,6 +119,9 @@ DATA_MODELS = ("ILP32", "LP64", "LLP64")
 
 # Skip reasons (keys of DefineSet.skipped).
 LINE_TOO_LONG = "line too long"
+#: A line that holds bytes the header's encoding cannot decode (a UTF-16 header cut in the middle of a character, an
+#: unpaired UTF-16 surrogate, a byte no Windows-1252 character has): it is not read, so no value is taken from it.
+UNDECODABLE = "holds bytes that could not be decoded"
 UNTERMINATED_COMMENT = "unterminated comment"
 MALFORMED = "malformed #define"
 NO_VALUE = "no value"
@@ -107,7 +144,56 @@ BAD_CAST = "unsupported cast"
 SIZEOF = "sizeof"
 SYNTAX = "syntax error"
 WORK_LIMIT = "work limit reached"
-_QUIET_REASONS = frozenset({NO_VALUE, RESERVED, FUNCTION_LIKE, NOT_SELECTED})
+NAME_TOO_LONG = "name too long"
+#: A character constant whose value depends on the compiler's character sets (see :func:`_char_value`).
+CHARSET_DEPENDENT = "character constant depends on the character set"
+#: A value that depends on the view's data model or plain ``char`` signedness, which the view does not decide (a raw
+#: view has neither a platform nor an architecture) or Binary Ninja could not give.
+UNDECIDED = "depends on what the view does not decide (data model or plain char signedness)"
+#: A definition of a name that a line that could not be read may define first (that line's first bytes show a
+#: ``#define`` of the name, or of a name they do not tell): the earliest definition of a name wins, so this one is
+#: not taken for it.
+EARLIER_UNREAD = "may be defined first in a line that could not be read"
+
+#: The units a skip reason counts: a line of the header (a logical line that was not read), a comment, or a definition
+#: (a ``#define`` directive, read and not imported: a name defined twice is two definitions, as the header's count of
+#: macro definitions counts them).
+LINE, COMMENT, DEFINITION = "line", "comment", "definition"
+#: Every skip reason, declared once: ``(reason, whether it is a limit, the unit it counts)``.  A limit is a cap of
+#: this plugin, or what could not be read or decided, rather than a rule of C: what was skipped for it was not read
+#: or evaluated in full, so it may be (or hold) an integer constant, and the counts of the header's constants are
+#: then lower bounds.  A quiet reason is no problem of the definition (it is no constant by design), so it gives no
+#: example.  The count of each reason is of its own unit and is never added to another unit's: a line too long to be
+#: read may hold no definition, and an unterminated comment is one comment, neither a definition.
+SKIP_REASONS: Tuple[Tuple[str, bool, str], ...] = (
+    (LINE_TOO_LONG, True, LINE), (UNDECODABLE, True, LINE), (UNTERMINATED_COMMENT, False, COMMENT),
+    (MALFORMED, False, DEFINITION), (NO_VALUE, False, DEFINITION), (RESERVED, False, DEFINITION),
+    (FUNCTION_LIKE, False, DEFINITION), (NOT_SELECTED, False, DEFINITION), (HASH_OPERATOR, False, DEFINITION),
+    (VARIADIC, False, DEFINITION), (TOO_LONG, True, DEFINITION), (TOO_DEEP, True, DEFINITION),
+    (TOO_LARGE, True, DEFINITION), (UNKNOWN, False, DEFINITION), (NOT_INTEGER, False, DEFINITION),
+    (FLOATING, False, DEFINITION), (BAD_NUMBER, False, DEFINITION), (DIVISION, False, DEFINITION),
+    (SHIFT, False, DEFINITION), (OUT_OF_RANGE, False, DEFINITION), (BAD_CAST, False, DEFINITION),
+    (SIZEOF, False, DEFINITION), (SYNTAX, False, DEFINITION), (WORK_LIMIT, True, DEFINITION),
+    (NAME_TOO_LONG, True, DEFINITION), (CHARSET_DEPENDENT, False, DEFINITION), (UNDECIDED, True, DEFINITION),
+    (EARLIER_UNREAD, True, DEFINITION),
+)
+#: The unit each skip reason counts (see :data:`SKIP_REASONS`).
+SKIP_UNITS: Mapping[str, str] = MappingProxyType({reason: unit for reason, _limit, unit in SKIP_REASONS})
+QUIET_REASONS = frozenset({NO_VALUE, RESERVED, FUNCTION_LIKE, NOT_SELECTED})
+_QUIET_REASONS = QUIET_REASONS  # the former private name
+#: Skip reasons of what was not read or evaluated in full because of a limit or of what could not be read or decided
+#: (derived from :data:`SKIP_REASONS`): it may be (or hold) an integer constant, so the number of the header's
+#: constants is then a lower bound.
+CAPPED_REASONS = frozenset(reason for reason, is_limit, _unit in SKIP_REASONS if is_limit)
+#: Why the number of names defined again with another value is a lower bound when a later definition of a name could
+#: not be compared with its first (it could not be evaluated, was malformed, or is in a line that could not be read).
+LATER_UNKNOWN = "a later definition of a name could not be read or evaluated, so whether it gives another value is unknown"
+
+
+def skip_unit(reason: str) -> Tuple[str, str]:
+    """``(noun, plural)`` of the unit ``reason`` counts (see :data:`SKIP_REASONS`), for a count of it."""
+    unit = SKIP_UNITS.get(reason, DEFINITION)
+    return unit, unit + "s"
 
 # A string or character literal without its closing quote takes the rest of the line (the closing quote is
 # optional), so a failed literal never makes the scanner restart at every quote: tokenizing is linear.
@@ -149,62 +235,371 @@ class _WorkLimit(LimitError):
 # --------------------------------------------------------------------------- reading lines
 
 
-def decode_header(raw: bytes) -> Tuple[bytes, Optional[str]]:
-    """``raw`` as UTF-8-compatible bytes: a UTF-8 BOM is dropped, UTF-16 (with BOM) is re-encoded.
+#: A character no wide decoding leaves in its text: an unpaired surrogate that decoding passed through (and a UTF-32
+#: unit that is no character, which :func:`_wide_text` writes as one).
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+#: What stands in the converted text for bytes that could not be decoded (its line is never read, see below).
+_REPLACEMENT = "\ufffd"
+#: The byte order marks of the wide encodings with the encoding and its code unit, the longest first (a UTF-32-LE
+#: mark begins as a UTF-16-LE one does).
+_WIDE_MARKS = ((b"\xff\xfe\x00\x00", "utf-32-le", 4), (b"\x00\x00\xfe\xff", "utf-32-be", 4),
+               (b"\xff\xfe", "utf-16-le", 2), (b"\xfe\xff", "utf-16-be", 2))
+#: Bytes of a header without a byte order mark that tell whether it is written in a wide encoding.
+_SNIFF = 256
+#: Bytes of UTF-32 decoded per call (a multiple of 4); a chunk that holds a unit no character has is decoded one unit
+#: at a time, so a header full of such units costs no more than one pass over it.
+_DECODE_CHUNK = 64 * 1024
 
-    Returns the bytes and the name of the encoding that was converted, if any.
+
+def _sniffed(raw: bytes) -> Optional[Tuple[str, int]]:
+    """``(encoding, code unit)`` of a header in UTF-16 or UTF-32 that has no byte order mark, told from its first
+    bytes: every code unit of them must hold an ASCII character other than NUL (as a C header starts: ``#``, ``/``,
+    a letter, a line end), its other bytes zero; None otherwise (a header of bytes, or one whose first characters do
+    not tell it: its lines then hold NUL bytes, which are never read, see :func:`_decode_line`)."""
+    for encoding, unit in (("utf-32-le", 4), ("utf-32-be", 4), ("utf-16-le", 2), ("utf-16-be", 2)):
+        sample = raw[:_SNIFF]
+        sample = sample[:len(sample) - len(sample) % unit]
+        if len(sample) < 2 * unit:
+            continue
+        low = 0 if encoding.endswith("le") else unit - 1
+        if all(0 < sample[index + low] < 0x80 and
+               not any(sample[index + other] for other in range(unit) if other != low)
+               for index in range(0, len(sample), unit)):
+            return encoding, unit
+    return None
+
+
+def _wide_text(body: bytes, encoding: str, unit: int) -> str:
+    """The text of ``body``, whole code units of ``encoding``: an unpaired surrogate stays in the text (decoding passes
+    it through), and a UTF-32 unit that is no character (above U+10FFFF) becomes one too (U+DFFF), so the caller finds
+    both with :data:`_LONE_SURROGATE`.  Linear in the size of ``body``."""
+    if unit == 2:
+        return body.decode(encoding, "surrogatepass")  # every 16-bit unit decodes so
+    order = "little" if encoding.endswith("le") else "big"
+    parts: List[str] = []
+    for start in range(0, len(body), _DECODE_CHUNK):
+        chunk = body[start:start + _DECODE_CHUNK]
+        try:
+            parts.append(chunk.decode(encoding, "surrogatepass"))
+        except UnicodeDecodeError:  # a unit above U+10FFFF: this chunk one unit at a time
+            codes = (int.from_bytes(chunk[index:index + 4], order) for index in range(0, len(chunk), 4))
+            parts.append("".join(chr(code) if code <= 0x10FFFF else "\udfff" for code in codes))
+    return "".join(parts)
+
+
+def decode_header(raw: bytes) -> Tuple[bytes, Optional[str], Tuple[int, ...]]:
+    """``raw`` as UTF-8-compatible bytes: a UTF-8 BOM is dropped, and a header in UTF-16 or UTF-32 is re-encoded (one
+    with a byte order mark, or one without that :func:`_sniffed` tells from its first characters).
+
+    Returns the bytes, the name of the encoding that was converted, if any (``utf-8-sig``, ``utf-16`` or ``utf-32``),
+    and the offsets in the returned bytes of every character that stands for bytes of ``raw`` that could not be
+    decoded: final bytes of a wide header that make no whole code unit (the file was cut), each unpaired surrogate
+    and each UTF-32 unit that is no character.  No byte is dropped silently: the line that holds one is not read
+    (:func:`header_lines` skips it as :data:`UNDECODABLE`), so no value is ever read from what is left of it.  The
+    work is linear in the size of ``raw``.
     """
     if raw.startswith(b"\xef\xbb\xbf"):
-        return raw[3:], "utf-8-sig"
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        encoding = "utf-16-le" if raw.startswith(b"\xff\xfe") else "utf-16-be"
-        text = raw[2:2 + (len(raw) - 2) // 2 * 2].decode(encoding, "replace")
-        return text.encode("utf-8", "replace"), "utf-16"
-    return raw, None
+        return raw[3:], "utf-8-sig", ()
+    wide = next(((encoding, unit, len(mark)) for mark, encoding, unit in _WIDE_MARKS if raw.startswith(mark)), None)
+    if wide is None:
+        sniffed = _sniffed(raw)
+        if sniffed is None:
+            return raw, None, ()
+        wide = sniffed + (0,)
+    encoding, unit, mark = wide
+    body = raw[mark:]
+    dangling = len(body) % unit
+    text = _wide_text(body[:len(body) - dangling], encoding, unit)
+    out: List[bytes] = []
+    bad: List[int] = []
+    size = 0
+    position = 0
+    for lone in _LONE_SURROGATE.finditer(text):
+        piece = text[position:lone.start()].encode("utf-8")
+        out.append(piece)
+        size += len(piece)
+        bad.append(size)
+        out.append(_REPLACEMENT.encode("utf-8"))
+        size += len(out[-1])
+        position = lone.end()
+    out.append(text[position:].encode("utf-8"))
+    size += len(out[-1])
+    if dangling:  # the last character was cut: what is left of its line is not read
+        bad.append(size)
+        out.append(_REPLACEMENT.encode("utf-8"))
+    return b"".join(out), encoding[:6], tuple(bad)
 
 
-def _decode_line(data: bytes) -> str:
+def _decode_line(data: bytes) -> Tuple[str, bool]:
+    """The code of a line as text, and whether every byte of it decoded (UTF-8, else Windows-1252; a byte that
+    character set has no character for is replaced, and the line is then not read, see :data:`UNDECODABLE`).  A NUL
+    byte is no character of C source text (it is a byte of a UTF-16 or UTF-32 header that neither a byte order mark
+    nor its first characters told, or of binary data), so a line holding one is not read either."""
+    if b"\x00" in data:
+        return data.decode("cp1252", "replace"), False
     try:
-        return data.decode("utf-8")
+        return data.decode("utf-8"), True
     except UnicodeDecodeError:
-        return data.decode("cp1252", "replace")
+        pass
+    try:
+        return data.decode("cp1252"), True
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace"), False
 
 
-def logical_lines(raw: bytes, skipped: Dict[str, int], should_cancel: Optional[Callable[[], bool]] = None,
-                  counter: Optional[List[int]] = None) -> Iterator[Tuple[int, str]]:
-    """``(line number, text)`` of every logical line, comments removed and continuations joined.
+#: The bytes the lexer stops at in code: a quote, or a slash that may start a comment.
+_CODE_STOP = re.compile(rb"[\"'/]")
+#: The bytes it stops at inside a literal: its closing quote, or a backslash (which takes the byte after it along).
+_LITERAL_STOP = MappingProxyType({0x22: re.compile(rb'[\\"]'), 0x27: re.compile(rb"[\\']")})
+#: Bytes one search of the lexer looks at, at most: no single C-level call scans a whole long line.
+_LEX_WINDOW = 64 * 1024
+#: Bytes of the code of a logical line that is not read that are kept, to tell what directive it is.
+_PREFIX = 4096
 
-    Over-long physical or logical lines are skipped and counted in
-    ``skipped``; more than :data:`MAX_LINES` physical lines raise
-    :class:`LimitError`.  ``counter[0]`` (when given) is kept equal to the
-    number of physical lines read so far.  ``should_cancel`` is asked every
-    1024 lines and every 64 KiB of input, whichever comes first.
+
+def _search(pattern: "re.Pattern[bytes]", data: bytes, start: int, end: int) -> int:
+    """The offset of the first byte of ``data[start:end]`` that ``pattern`` (one byte) matches, or -1, searched one
+    window of :data:`_LEX_WINDOW` bytes at a time."""
+    while start < end:
+        stop = min(end, start + _LEX_WINDOW)
+        match = pattern.search(data, start, stop)
+        if match is not None:
+            return match.start()
+        start = stop
+    return -1
+
+
+def _find(data: bytes, needle: bytes, start: int, end: int) -> int:
+    """``data.find(needle, start, end)`` one window at a time (each window overlaps the next by ``len(needle) - 1``
+    bytes, so a needle across two windows is found)."""
+    while start < end:
+        found = data.find(needle, start, min(end, start + _LEX_WINDOW + len(needle) - 1))
+        if found >= 0:
+            return found
+        start += _LEX_WINDOW
+    return -1
+
+
+class _Code:
+    """The code of one physical line as the lexer leaves it: spans of the header, each comment as one space.  The
+    first ``limit`` bytes are kept and every byte is counted (``size``), so a line of any length costs bounded
+    memory."""
+
+    __slots__ = ("parts", "size", "limit")
+
+    def __init__(self, limit: int) -> None:
+        #: ``(start, end)`` of each span kept, ``(-1, -1)`` for the space a comment leaves.
+        self.parts: List[Tuple[int, int]] = []
+        self.size = 0
+        self.limit = limit
+
+    def add(self, start: int, end: int) -> None:
+        if end <= start:
+            return
+        room = self.limit - self.size
+        if room > 0:
+            self.parts.append((start, min(end, start + room)))
+        self.size += end - start
+
+    def space(self) -> None:
+        if self.size < self.limit:
+            self.parts.append((-1, -1))
+        self.size += 1
+
+    def text(self, data: bytes) -> bytes:
+        return b"".join(b" " if start < 0 else data[start:end] for start, end in self.parts)
+
+
+#: A byte no character set a line is read with has a character for (Windows-1252 has none for these five), and NUL.
+_NO_CHARACTER = re.compile(rb"[\x00\x81\x8d\x8f\x90\x9d]")
+
+
+def _undecodable(data: bytes, start: int, end: int, bad: Sequence[int]) -> bool:
+    """Whether the physical line ``data[start:end]``, comments included, holds bytes that could not be decoded: one at
+    an offset of ``bad`` (the sorted offsets :func:`decode_header` gives), a NUL byte (no character of C source text:
+    a byte of a UTF-16 or UTF-32 header that neither a byte order mark nor its first characters told, or of binary
+    data), or a byte Windows-1252 has no character for in a line that is no UTF-8 either.  Such a line is in an
+    encoding this plugin does not read, so not even where its comments end is trusted for it.  Each search looks at
+    one window of :data:`_LEX_WINDOW` bytes at most."""
+    index = bisect_left(bad, start)
+    if index < len(bad) and bad[index] < end:
+        return True
+    if _search(_NO_CHARACTER, data, start, end) < 0:
+        return False
+    if _find(data, b"\x00", start, end) >= 0:
+        return True
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        for piece in range(start, end, _LEX_WINDOW):
+            decoder.decode(data[piece:min(end, piece + _LEX_WINDOW)])
+        decoder.decode(b"", True)
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
+class _Lexer:
+    """The lexical state of a header at the end of a physical line, and the one reader of it.
+
+    Every physical line passes through :meth:`scan`, whether its logical line is read or not (its code too long to
+    be read, or holding bytes that could not be decoded), so a comment, a literal or a continuation that a line
+    opens or closes is known after it, whatever its length: the scan is linear, its searches bounded by
+    :data:`_LEX_WINDOW` bytes each, and ``should_cancel`` is asked every 64 KiB of a long line.  A string or
+    character literal ends at the end of its logical line, as the tokenizer reads it (:data:`_TOKEN`).
+    """
+
+    __slots__ = ("block", "line_comment", "quote")
+
+    def __init__(self) -> None:
+        self.block = False
+        self.line_comment = False
+        self.quote = 0
+
+    def scan(self, data: bytes, start: int, end: int, code: _Code,
+             should_cancel: Optional[Callable[[], bool]] = None) -> None:
+        """Run over ``data[start:end]``, one physical line without its terminator and without the backslash that
+        continues it, keeping its code in ``code``."""
+        pos = start
+        next_poll = start + _POLL_BYTES
+        while pos < end:
+            if should_cancel is not None and pos >= next_poll:
+                next_poll = pos + _POLL_BYTES
+                if should_cancel():
+                    raise AnalysisCancelled("cancelled while reading the header")
+            if self.line_comment:
+                return
+            if self.block:
+                close = _find(data, b"*/", pos, end)
+                if close < 0:
+                    return
+                self.block = False
+                code.space()
+                pos = close + 2
+            elif self.quote:
+                stop = _search(_LITERAL_STOP[self.quote], data, pos, end)
+                if stop < 0:
+                    code.add(pos, end)
+                    return
+                after = min(stop + 2, end) if data[stop] == 0x5C else stop + 1
+                if data[stop] != 0x5C:
+                    self.quote = 0
+                code.add(pos, after)
+                pos = after
+            else:
+                stop = _search(_CODE_STOP, data, pos, end)
+                if stop < 0:
+                    code.add(pos, end)
+                    return
+                byte = data[stop]
+                following = data[stop + 1] if stop + 1 < end else -1
+                if byte == 0x2F and following in (0x2A, 0x2F):
+                    code.add(pos, stop)
+                    if following == 0x2F:
+                        self.line_comment = True
+                        return
+                    self.block = True
+                    pos = stop + 2
+                    continue
+                code.add(pos, stop + 1)
+                if byte != 0x2F:
+                    self.quote = byte
+                pos = stop + 1
+
+    def line_end(self, continued: bool) -> None:
+        """A physical line ended: a ``//`` comment goes on only over a continuation."""
+        if not continued:
+            self.line_comment = False
+
+
+#: What the first bytes of a logical line that could not be read show it to be (see :func:`_directive`).
+DEFINE, UNDEF, OTHER, UNTOLD = "define", "undef", "other", "untold"
+
+
+def _directive(text: str, whole: bool) -> Tuple[str, str]:
+    """What the code of a logical line that could not be read is, from its first bytes (``text``, decoded as the
+    line would be; ``whole`` when they are all of it), told as :func:`parse_defines` reads a line:
+    ``(DEFINE, name)`` or ``(UNDEF, name)`` (``name`` empty when the directive names no macro), ``(OTHER, "")`` for
+    any other line, and ``(UNTOLD, "")`` when those bytes end before they tell it."""
+    stripped = text.lstrip()
+    if not stripped or stripped == "#" or (stripped.startswith("#") and not stripped[1:].lstrip()):
+        return (OTHER, "") if whole else (UNTOLD, "")
+    if not stripped.startswith("#"):
+        return OTHER, ""
+    directive = stripped[1:].lstrip()
+    for word in (DEFINE, UNDEF):
+        if not directive.startswith(word):
+            continue
+        rest = directive[len(word):]
+        if not rest:
+            return (word, "") if whole else (UNTOLD, "")
+        if not rest[0].isspace():
+            return OTHER, ""
+        rest = rest.lstrip()
+        named = _IDENTIFIER.match(rest)
+        if named is None:
+            return (word, "") if (whole or rest) else (UNTOLD, "")
+        if named.end() == len(rest) and not whole:
+            return UNTOLD, ""
+        return word, named.group()
+    if not whole and any(word.startswith(directive) for word in (DEFINE, UNDEF)):
+        return UNTOLD, ""
+    return OTHER, ""
+
+
+@dataclass(frozen=True)
+class HeaderLine:
+    """One logical line of a header: the number of its first physical line, and its code (comments removed,
+    continuations joined) when it was read.  Otherwise ``text`` is None, ``skipped`` says why
+    (:data:`LINE_TOO_LONG` or :data:`UNDECODABLE`: one line of that reason) and ``directive`` what its first bytes
+    show it to be (see :func:`_directive`), so a definition it may hold is never taken from a later line."""
+
+    number: int
+    text: Optional[str]
+    skipped: str = ""
+    directive: Tuple[str, str] = ("", "")
+
+
+def header_lines(raw: bytes, skipped: Dict[str, int], should_cancel: Optional[Callable[[], bool]] = None,
+                 counter: Optional[List[int]] = None, bad: Sequence[int] = ()) -> Iterator[HeaderLine]:
+    """Every logical line of a header (see :class:`HeaderLine`), comments removed and continuations joined.
+
+    Every physical line, of any length, passes through the one lexer (:class:`_Lexer`), so the comments, literals
+    and continuations of a line that is not read still open and close where they do.  A logical line whose code
+    (comments removed) is longer than :data:`MAX_LINE` is not read (:data:`LINE_TOO_LONG`), and neither is one with
+    a physical line that holds bytes that could not be decoded, in its code or in a comment (:data:`UNDECODABLE`, see
+    :func:`_undecodable`: one at an offset of ``bad``, the sorted offsets :func:`decode_header` gives, a NUL byte, or
+    one no character set the line is read with has a character for); each is counted in ``skipped`` as one line of
+    its reason.  A comment line of any length whose bytes all decode is read (its code is short).  More than :data:`MAX_LINES`
+    physical lines raise :class:`LimitError`.  ``counter[0]`` (when given) is kept equal to the number of physical
+    lines read so far.  ``should_cancel`` is asked every 1024 lines and every 64 KiB of input, whichever comes first.
     """
     reader = ByteReader(raw)
-    out: List[str] = []
-    out_len = 0
-    in_block = in_line_comment = False
-    quote = ""
-    start = 0
-    number = 0
-    dropped = False
+    lexer = _Lexer()
+    pieces: List[str] = []
+    size = 0  # code bytes of the logical line so far
+    prefix = bytearray()
+    too_long = undecodable = False
+    fresh = True
+    start = number = 0
     next_poll = _POLL_BYTES
+
+    def finish() -> HeaderLine:
+        reason = LINE_TOO_LONG if too_long else UNDECODABLE if undecodable else ""
+        if not reason:
+            return HeaderLine(start, "".join(pieces))
+        skipped[reason] = skipped.get(reason, 0) + 1
+        return HeaderLine(start, None, reason, _directive(bytes(prefix).decode("utf-8", "replace"),
+                                                          size <= len(prefix)))
+
     while True:
         if should_cancel is not None and reader.pos >= next_poll:
             next_poll = reader.pos + _POLL_BYTES
             if should_cancel():
                 raise AnalysisCancelled("cancelled while reading the header")
-        try:
-            data = reader.line(MAX_LINE)
-        except LimitError:
-            number += 1
-            if counter is not None:
-                counter[0] = number
-            skipped[LINE_TOO_LONG] = skipped.get(LINE_TOO_LONG, 0) + 1
-            out, out_len, quote, in_line_comment, dropped = [], 0, "", False, False
-            continue
-        if data is None:
+        span = reader.span()
+        if span is None:
             break
+        line_start, line_end = span
         number += 1
         if counter is not None:
             counter[0] = number
@@ -214,72 +609,42 @@ def logical_lines(raw: bytes, skipped: Dict[str, int], should_cancel: Optional[C
             next_poll = reader.pos + _POLL_BYTES
             if should_cancel():
                 raise AnalysisCancelled("cancelled while reading the header")
-        text = _decode_line(data)
-        if not out and not in_block:
-            start = number
-        continued = text.endswith("\\")
-        if continued:
-            text = text[:-1]
-        if in_line_comment:
-            in_line_comment = continued
-            if continued:
-                continue
-            text = ""
-        pieces: List[str] = []
-        index = 0
-        length = len(text)
-        while index < length:
-            if in_block:
-                end = text.find("*/", index)
-                if end < 0:
-                    index = length
-                    break
-                in_block = False
-                index = end + 2
-                pieces.append(" ")
-                continue
-            char = text[index]
-            if quote:
-                pieces.append(char)
-                if char == "\\" and index + 1 < length:
-                    pieces.append(text[index + 1])
-                    index += 2
-                    continue
-                if char == quote:
-                    quote = ""
-                index += 1
-                continue
-            if char in "\"'":
-                quote = char
-                pieces.append(char)
-                index += 1
-                continue
-            if char == "/" and index + 1 < length and text[index + 1] in "*/":
-                if text[index + 1] == "*":
-                    in_block = True
-                    index += 2
-                    continue
-                in_line_comment = continued
-                break
-            pieces.append(char)
-            index += 1
-        piece = "".join(pieces)
-        out_len += len(piece)
-        if out_len > MAX_LINE:
-            dropped = True
-        else:
-            out.append(piece)
-        if continued or in_block:
+        if fresh:
+            start, fresh = number, False
+        continued = line_end > line_start and raw[line_end - 1] == 0x5C
+        code = _Code(max(0, MAX_LINE + 1 - size))
+        lexer.scan(raw, line_start, line_end - 1 if continued else line_end, code, should_cancel)
+        lexer.line_end(continued)
+        size += code.size
+        data = code.text(raw)
+        if len(prefix) < _PREFIX:
+            prefix += data[:_PREFIX - len(prefix)]
+        if size > MAX_LINE:
+            too_long = True
+        elif not too_long and not undecodable:
+            text, decoded = _decode_line(data)
+            if decoded and not _undecodable(raw, line_start, line_end, bad):
+                pieces.append(text)
+            else:
+                undecodable = True
+        if continued or lexer.block:
             continue
-        if dropped:
-            skipped[LINE_TOO_LONG] = skipped.get(LINE_TOO_LONG, 0) + 1
-        else:
-            yield start, "".join(out)
-        out, out_len, quote, dropped = [], 0, "", False
-    if in_block:
+        yield finish()
+        pieces, size, prefix, too_long, undecodable, fresh = [], 0, bytearray(), False, False, True
+        lexer.quote = 0  # a literal ends at the end of its logical line
+    if lexer.block:
         skipped[UNTERMINATED_COMMENT] = skipped.get(UNTERMINATED_COMMENT, 0) + 1
-    if out and not dropped:
-        yield start, "".join(out)
+    if not fresh:  # a logical line in progress at the end: continued, or in a comment never closed
+        yield finish()
+
+
+def logical_lines(raw: bytes, skipped: Dict[str, int], should_cancel: Optional[Callable[[], bool]] = None,
+                  counter: Optional[List[int]] = None, bad: Sequence[int] = ()) -> Iterator[Tuple[int, str]]:
+    """``(line number, text)`` of every logical line that is read (see :func:`header_lines`, which counts the others
+    in ``skipped``)."""
+    for line in header_lines(raw, skipped, should_cancel, counter, bad):
+        if line.text is not None:
+            yield line.number, line.text
 
 
 # --------------------------------------------------------------------------- tokens
@@ -320,6 +685,7 @@ class CValue:
     type: CType
 
 
+_SCHAR = CType(8, True)
 _INT = CType(32, True)
 _UINT = CType(32, False)
 _LLONG = CType(64, True)
@@ -389,14 +755,16 @@ _KEEP_CAST = "keep"
 
 
 class _Model:
-    """Widths of ``long`` and pointers for one data model, and a memo of parsed literals."""
+    """Widths of ``long`` and pointers for one data model, whether plain ``char`` is signed, and a memo of
+    parsed literals."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, char_signed: bool = True) -> None:
         if name not in DATA_MODELS:
             raise ValueError(f"unknown data model {name!r}")
         self.name = name
         self.long_bits = 64 if name == "LP64" else 32
         self.ptr_bits = 32 if name == "ILP32" else 64
+        self.char_signed = bool(char_signed)
         #: ``id(text) -> (text, value or skip reason)``; the entry keeps ``text`` alive, so its id stays unique.
         self._memo: Dict[int, Tuple[str, object]] = {}
 
@@ -413,7 +781,7 @@ class _Model:
                 tick(1 + len(text) // _LITERAL_CHARS_PER_UNIT)
             result: object
             try:
-                result = self.literal(text) if kind == "num" else _char_value(text)
+                result = self.literal(text) if kind == "num" else _char_value(text, self.char_signed)
             except _Unresolved as exc:
                 result = exc.reason
             if len(self._memo) >= _MAX_MEMO:
@@ -434,11 +802,20 @@ class _Model:
         return CType(int(bits), signed)  # type: ignore[call-overload]
 
     def words(self, words: Sequence[str]) -> object:
-        """The type of a list of C type keywords (``unsigned long long``); :data:`_BOOL_CAST` for ``_Bool``."""
+        """The type of a list of C type keywords (``unsigned long long``); :data:`_BOOL_CAST` for ``_Bool``.
+
+        Plain ``char`` (neither ``signed`` nor ``unsigned``) has the target's
+        signedness (``char_signed``), as a one-character constant does:
+        ``(char)0xff`` is -1 where ``char`` is signed and 255 where it is
+        unsigned.  ``signed char``, ``unsigned char`` and ``__int8`` keep
+        their own signedness on every target.
+        """
         if any(w in ("float", "double") for w in words):
             raise _Unresolved(FLOATING)
         signed = "unsigned" not in words
         longs = words.count("long")
+        if "char" in words and "signed" not in words and "unsigned" not in words:
+            return CType(8, self.char_signed)
         if "char" in words or "__int8" in words:
             bits = 8
         elif "short" in words or "__int16" in words:
@@ -542,34 +919,75 @@ def _escape(body: str, index: int, end: Optional[int] = None) -> Tuple[int, int]
     raise _Unresolved(BAD_NUMBER)
 
 
-def _char_value(text: str) -> CValue:
+def _char_value(text: str, char_signed: bool = True) -> CValue:
     """A character constant: ``'A'`` is 65, ``'ABCD'`` packs big-endian as GCC and MSVC do (an int).
 
-    An unterminated constant (the tokenizer lets it run to the end of the
-    line) and one of more than four characters are malformed; the scan stops
-    at the fifth character, so a long one costs no more than a short one.
+    A plain (not ``L``, ``u`` or ``U``) one-character constant is a ``char``
+    converted to ``int`` (C11 6.4.4.4p10): where plain ``char`` is signed
+    (``char_signed``: x86, x86_64 and Windows targets) ``'\\xff'`` is -1 and
+    ``'\\x80'`` is -128, as GCC and MSVC give them; where it is unsigned
+    (every ARM, AArch64, PowerPC, RISC-V and s390 variant on Linux and other
+    ELF systems, see :func:`.context.char_signed`) they are 255 and 128.
+
+    A plain constant takes only bytes: an ``\\x`` or octal escape above
+    ``0xff`` is :data:`OUT_OF_RANGE` (C11 6.4.4.4p9), and a character outside
+    ASCII, written as such or as a ``\\u``/``\\U`` escape, is
+    :data:`CHARSET_DEPENDENT`: its bytes depend on the compiler's source and
+    execution character sets (``'\\u00ff'`` is the two bytes ``c3 bf`` in
+    UTF-8, which GCC makes the constant ``0xc3bf``, and ``ff`` in Latin-1).  ``L``, ``u``
+    and ``U`` constants hold one character code: ``U`` is a 32-bit unsigned
+    ``char32_t``; ``u`` is a 16-bit ``char16_t``, so an ``\\x`` or octal
+    escape above ``0xffff`` is :data:`OUT_OF_RANGE` and a character above it
+    (two UTF-16 units) is :data:`CHARSET_DEPENDENT`; ``L`` is a ``wchar_t``,
+    16 bits wide on Windows and 32 on other targets, so any code above
+    ``0xffff`` is :data:`CHARSET_DEPENDENT`.  Their multi-character forms are
+    implementation-defined (:data:`CHARSET_DEPENDENT`).  An unterminated
+    constant (the tokenizer lets it run to the end of the line) and one of
+    more than four characters are malformed; the scan stops at the fifth
+    character, so a long one costs no more than a short one.
     """
     open_quote = text.find("'")
     if open_quote < 0 or len(text) - open_quote < 2 or not text.endswith("'"):
         raise _Unresolved(BAD_NUMBER)
+    prefix = text[:open_quote]
     body_end = len(text) - 1
     codes: List[int] = []
+    numeric = False  # whether the last code came from an \x or octal escape
     index = open_quote + 1
     while index < body_end:
         if len(codes) == 4:
             raise _Unresolved(BAD_NUMBER)
         if text[index] == "\\":
+            kind = text[index + 1] if index + 1 < body_end else ""
             code, index = _escape(text, index, body_end)
+            numeric = kind in "xX01234567"  # never empty here: _escape refuses a backslash at the end
+            if not prefix and kind in ("u", "U") and code > 0x7F:
+                raise _Unresolved(CHARSET_DEPENDENT)
+            if not prefix and code > 0xFF:
+                raise _Unresolved(OUT_OF_RANGE)
         else:
-            code, index = ord(text[index]), index + 1
+            code, index, numeric = ord(text[index]), index + 1, False
+            if not prefix and code > 0x7F:
+                raise _Unresolved(CHARSET_DEPENDENT)
         codes.append(code)
     if not codes:
         raise _Unresolved(BAD_NUMBER)
+    if prefix:
+        if len(codes) > 1:
+            raise _Unresolved(CHARSET_DEPENDENT)
+        code = codes[0]
+        if prefix == "U":
+            return _wrap(code, _UINT)
+        if code > 0xFFFF:  # a char16_t, or a wchar_t that is 16 bits wide on Windows
+            raise _Unresolved(OUT_OF_RANGE if numeric and prefix == "u" else CHARSET_DEPENDENT)
+        return CValue(code, _INT)
     if len(codes) == 1:
+        if char_signed:  # a plain char, converted to int
+            return _wrap(_wrap(codes[0], _SCHAR).value, _INT)
         return _wrap(codes[0], _INT)
     value = 0
     for code in codes:
-        value = (value << 8) | (code & 0xFF)
+        value = (value << 8) | code
     return _wrap(value, _INT)
 
 
@@ -599,24 +1017,62 @@ _Hidden = FrozenSet[str]
 _Pending = Deque[Tuple[Token, _Hidden]]
 
 
-class MacroTable:
-    """The macros of one header (first definition wins) and their evaluation under a data model.
+def _choices(given: object, kind: type, what: str) -> Tuple:
+    """``given`` as a non-empty tuple of possibilities (one value, or a sequence of them), each checked."""
+    values = (given,) if isinstance(given, (str, bool)) else tuple(given)  # type: ignore[arg-type]
+    if not values:
+        raise ValueError(f"no {what} given")
+    for value in values:
+        if not isinstance(value, kind):
+            raise ValueError(f"{what} must be given as {kind.__name__}, not {type(value).__name__}")
+    return tuple(dict.fromkeys(values))
 
+
+class MacroTable:
+    """The macros of one header (first definition wins) and their evaluation under the target's data model.
+
+    ``data_model`` is one of :data:`DATA_MODELS` or a sequence of the ones
+    the target may have; ``char_signed`` tells whether plain ``char`` is
+    signed on the target (for character constants, see :func:`_char_value`,
+    and casts to plain ``char`` alike), or is a sequence of the possibilities.
+    A name is evaluated under every combination and gets a value only when
+    they all agree (otherwise it is :data:`UNDECIDED`).
     ``should_cancel`` (optional) is asked every 65,536 units of expansion
     work and raises :class:`AnalysisCancelled` when it returns True.
     ``built`` counts the token entries the current evaluation materialized
     (pushed object-like bodies and substituted function-like bodies) and
     ``peak`` the most of any evaluation; neither ever exceeds
     :data:`MAX_EXPANDED`.
+
+    A line that could not be read may define a macro (:func:`header_lines` tells which from its first bytes): a name
+    it defines first is never taken from a later definition (:data:`EARLIER_UNREAD`), a name it defines again, and
+    one whose later definition is malformed, has a later definition that could not be compared
+    (:attr:`unsure`), and when it may define a name it does not tell, every name is so.
     """
 
-    def __init__(self, data_model: str, should_cancel: Optional[Callable[[], bool]] = None) -> None:
-        self.model = _Model(data_model)
+    def __init__(self, data_model: Union[str, Sequence[str]], should_cancel: Optional[Callable[[], bool]] = None,
+                 char_signed: Union[bool, Sequence[bool]] = True) -> None:
+        models = _choices(data_model, str, "data model")
+        chars = _choices(char_signed, bool, "plain char signedness")
+        self.models = tuple(_Model(model, signed) for model in models for signed in chars)
+        self.model = self.models[0]
         self.macros: Dict[str, Macro] = {}
         #: Names in the order they were (last) defined; a dict keeps insertion order and removes in O(1).
         self.order: Dict[str, None] = {}
-        self.conflicts = 0
-        self.conflict_names: List[str] = []
+        #: Later definitions of a name with another body, to be compared by value (at most MAX_ALTERNATIVES each).
+        self.alternatives: Dict[str, List[Macro]] = {}
+        #: Names with more later definitions than are kept.
+        self.alternatives_cut: Dict[str, None] = {}
+        #: The ``#define`` directives of each name since it was last defined anew (the unit of a skip count).
+        self.directives: Dict[str, int] = {}
+        #: Names a line that could not be read defines first: a later definition of one is not its first.
+        self.unread: Dict[str, None] = {}
+        #: Names with a later definition that could not be compared with the first (not read, or malformed).
+        self.unsure: Dict[str, None] = {}
+        #: Whether a line that could not be read may define a name it does not tell (every name may be so), and the
+        #: names undefined since, which a later definition defines anew.
+        self.blind = False
+        self.cleared: Dict[str, None] = {}
         self.work = 0
         self.built = 0
         self.peak = 0
@@ -625,6 +1081,13 @@ class MacroTable:
         self._next_poll = _POLL_WORK
 
     # -- definitions
+
+    def _malformed(self, name: str) -> Tuple[str, str]:
+        """A malformed ``#define`` of ``name``: it defines nothing, and when it is a later definition of a macro the
+        table holds, whether it gives that macro another value is unknown."""
+        if name in self.macros:
+            self.unsure[name] = None
+        return name, MALFORMED
 
     def define(self, text: str) -> Tuple[Optional[str], str]:
         """Record ``#define`` with ``text`` the part after the directive name.
@@ -642,20 +1105,23 @@ class MacroTable:
         if rest.startswith("("):
             close = rest.find(")")
             if close < 0:
-                return name, MALFORMED
+                return self._malformed(name)
             raw = [p.strip() for p in rest[1:close].split(",")] if rest[1:close].strip() else []
             if raw and raw[-1].endswith("..."):
                 problem = VARIADIC
                 raw[-1] = raw[-1][:-3].strip() or "__VA_ARGS__"
             if any(_IDENTIFIER.fullmatch(p) is None for p in raw) or len(set(raw)) != len(raw):
-                return name, MALFORMED
+                return self._malformed(name)
             params = tuple(raw)
             rest = rest[close + 1:]
         elif rest and not rest[0].isspace():
-            return name, MALFORMED
+            return self._malformed(name)
+        if name not in self.macros and (name in self.unread or (self.blind and name not in self.cleared)):
+            return name, EARLIER_UNREAD
         source = rest.strip()
         known = self.macros.get(name)
         if known is not None and known.params == params and known.source == source:
+            self.directives[name] = self.directives.get(name, 0) + 1
             return name, ""  # the same definition again: nothing to tokenize or compare
         body: Tuple[Token, ...] = ()
         if len(source) > MAX_BODY:
@@ -669,22 +1135,55 @@ class MacroTable:
             problem = HASH_OPERATOR
         macro = Macro(name, params, body, problem, source)
         if known is not None:
-            if not known.same_as(macro):
-                self.conflicts += 1
-                if len(self.conflict_names) < MAX_EXAMPLES:
-                    self.conflict_names.append(name)
+            if not known.same_as(macro):  # compared by value once every macro is known (see conflicts())
+                kept = self.alternatives.setdefault(name, [])
+                if any(other.same_as(macro) for other in kept):
+                    pass
+                elif len(kept) < MAX_ALTERNATIVES:
+                    kept.append(macro)
+                else:
+                    self.alternatives_cut[name] = None
+            self.directives[name] = self.directives.get(name, 0) + 1
             return name, ""
         if len(self.macros) >= MAX_DEFINES:
             raise LimitError(f"more than {MAX_DEFINES} macro definitions")
         self.macros[name] = macro
         self.order[name] = None
+        self.directives[name] = 1
         return name, ""
+
+    def unread_define(self, name: str) -> None:
+        """A line that could not be read defines ``name`` (from its first bytes): a later definition of a name the
+        table does not hold yet is not its first, and whether one the table holds gets another value is unknown."""
+        if not name:
+            return  # a #define that names no macro defines nothing
+        if name in self.macros:
+            self.unsure[name] = None
+        else:
+            self.unread[name] = None
+            self.cleared.pop(name, None)
+
+    def unread_untold(self) -> None:
+        """A line that could not be read may define a name its first bytes do not tell: every name may be one."""
+        self.blind = True
+        self.cleared.clear()
+        self.unsure.update(dict.fromkeys(self.macros))
 
     def undef(self, text: str) -> None:
         """Forget a macro (``#undef``); a later ``#define`` of the name is a new definition."""
         match = _IDENTIFIER.match(text.strip())
-        if match is not None and self.macros.pop(match.group(), None) is not None:
-            self.order.pop(match.group(), None)
+        if match is None:
+            return
+        name = match.group()
+        if self.macros.pop(name, None) is not None:
+            self.order.pop(name, None)
+            self.alternatives.pop(name, None)
+            self.alternatives_cut.pop(name, None)
+        self.directives.pop(name, None)
+        self.unread.pop(name, None)
+        self.unsure.pop(name, None)
+        if self.blind:
+            self.cleared[name] = None
 
     def defined(self, name: str) -> bool:
         return name in self.macros
@@ -791,14 +1290,73 @@ class MacroTable:
 
     def evaluate(self, name: str) -> CValue:
         """The value of the object-like macro ``name``; raises :class:`_Unresolved` or :class:`_WorkLimit`."""
-        macro = self.macros[name]
+        return self._evaluate_macro(self.macros[name])
+
+    def _evaluate_macro(self, macro: Macro) -> CValue:
+        """The value of an object-like ``macro`` (the one recorded, or a later definition of its name).
+
+        Its body is expanded once (its own name hidden, as when the name is
+        expanded) and evaluated under every possible model of the target; the
+        value is the one they all give, :data:`UNDECIDED` when they differ.
+        """
         if macro.problem:
             raise _Unresolved(macro.problem)
         if not macro.body:
             raise _Unresolved(NO_VALUE)
         self._expanded = self.built = 0
-        tokens = [t for t, _h in self.expand([(("id", name), frozenset())])]
-        return _Evaluator(tokens, self.model, conditional=False, tick=self._tick).run()
+        self._tick(len(macro.body))
+        self._reserve(len(macro.body))
+        hidden = frozenset({macro.name})
+        tokens = [t for t, _h in self.expand([(t, hidden) for t in macro.body])]
+        results: List[object] = []
+        for model in self.models:
+            try:
+                results.append(_Evaluator(tokens, model, conditional=False, tick=self._tick).run())
+            except _Unresolved as exc:
+                results.append(exc.reason)
+        first = results[0]
+        if all(isinstance(result, CValue) for result in results):
+            if all(result.value == first.value for result in results):  # type: ignore[union-attr]
+                return first  # type: ignore[return-value]
+            raise _Unresolved(UNDECIDED)
+        if all(result == first for result in results):  # the same reason under every model
+            raise _Unresolved(first)  # type: ignore[arg-type]
+        raise _Unresolved(UNDECIDED)
+
+    def conflicts(self, evaluated: Mapping[str, int]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+        """``(conflicting, unknown)``: the names of ``evaluated`` (name -> value of its first definition) that a
+        later definition gives another value (or is no object-like macro), and those for which that could not be
+        told (a later definition could not be evaluated, was malformed or is in a line that could not be read, or
+        more were made than are kept), in definition order."""
+        conflicting: List[str] = []
+        unknown: List[str] = []
+        for name in self.order:
+            if name not in evaluated:
+                continue
+            later = self.alternatives.get(name, ())
+            verdict = ""
+            for macro in later:
+                if not macro.object_like:
+                    verdict = "conflict"
+                    break
+                try:
+                    value = self._evaluate_macro(macro).value
+                except _Unresolved:
+                    verdict = verdict or "unknown"
+                    continue
+                except _WorkLimit:
+                    verdict = verdict or "unknown"
+                    break
+                if value != evaluated[name]:
+                    verdict = "conflict"
+                    break
+            if not verdict and (name in self.alternatives_cut or name in self.unsure):
+                verdict = "unknown"
+            if verdict == "conflict":
+                conflicting.append(name)
+            elif verdict == "unknown":
+                unknown.append(name)
+        return tuple(conflicting), tuple(unknown)
 
     def condition(self, text: str) -> bool:
         """The truth of an ``#if``/``#elif`` expression (``defined`` works; unknown names are 0).
@@ -1079,7 +1637,22 @@ def group_families(names: Sequence[str], family: Optional[str] = None, stem: str
 
 @dataclass(frozen=True)
 class DefineSet:
-    """The integer constants of a header and why the other definitions were skipped."""
+    """The integer constants of a header and why the other definitions were skipped.
+
+    ``definitions`` is the number of ``#define`` directives the header holds that name a macro (a name defined twice
+    counts twice, and so does a definition in a line that was not read whose first bytes show it).  ``conflicts`` is
+    the number of names (of ``constants``) that a later definition gives another value, ``conflict_examples`` the
+    first of them; ``conflicts_unknown`` the number of names for which that could not be told (a later definition
+    could not be evaluated, was malformed or is in a line that could not be read).  ``unresolved_examples`` are the
+    first of the definitions skipped for a reason that is not quiet (see :data:`QUIET_REASONS`);
+    :attr:`unresolved_total` counts them all.
+
+    What of the header could not be read or evaluated is recorded once, :attr:`unread`, and every count of its content
+    is a :class:`~.counts.Count` that takes its lower-bound reasons from there alone (:attr:`definitions_count`,
+    :attr:`constants_count`, :attr:`families_count`, :attr:`conflicts_count`, :attr:`undecided_count`): a report
+    renders only those, so one line that could not be read never leaves one count of a report exact and another one
+    a lower bound for the same reason.
+    """
 
     constants: Tuple[Tuple[str, int], ...]
     families: Mapping[str, Tuple[Tuple[str, int], ...]]
@@ -1089,10 +1662,85 @@ class DefineSet:
     lines: int
     definitions: int
     conflict_examples: Tuple[str, ...] = ()
+    conflicts_unknown: int = 0
 
     @property
     def empty(self) -> bool:
+        """Whether no integer constant was imported (the count of them, :attr:`constants_count`, says whether that
+        is all there are)."""
         return not self.constants
+
+    def _unread_lines(self) -> Tuple[str, ...]:
+        return tuple(f"{SKIP_UNITS[reason]}s skipped as {reason!r} may hold integer #define lines"
+                     for reason in sorted(self.skipped)
+                     if reason in CAPPED_REASONS and SKIP_UNITS[reason] != DEFINITION and self.skipped[reason])
+
+    def _unevaluated(self, but: str = "") -> Tuple[str, ...]:
+        return tuple(f"definitions skipped as {reason!r} may be integer constants" for reason in sorted(self.skipped)
+                     if reason in CAPPED_REASONS and SKIP_UNITS[reason] == DEFINITION and self.skipped[reason] and
+                     reason != but)
+
+    def _uncompared(self) -> Tuple[str, ...]:
+        return (LATER_UNKNOWN,) if self.conflicts_unknown else ()
+
+    @property
+    def unread(self) -> Tuple[str, ...]:
+        """Everything of the header that could not be read or evaluated, one text per kind: the lines that were not
+        read (they may hold ``#define`` lines), the definitions a limit of this plugin, or what the view does not
+        decide, left unevaluated (they may be integer constants), and the later definitions that could not be
+        compared with a first one.  The one source of the lower-bound reasons of every count of the header's
+        content."""
+        return self._unread_lines() + self._unevaluated() + self._uncompared()
+
+    @property
+    def uncounted(self) -> Tuple[str, ...]:
+        """Why the number of the header's integer constants (and families) may be larger than counted: the lines
+        that were not read and the definitions that were not evaluated (see :attr:`unread`)."""
+        return self._unread_lines() + self._unevaluated()
+
+    @property
+    def constants_count(self) -> Count:
+        """The number of the header's integer constants: those imported, a lower bound when something that may be one
+        was not read or not evaluated (see :attr:`unread`)."""
+        return count_of(len(self.constants), self.uncounted)
+
+    @property
+    def families_count(self) -> Count:
+        """The number of families of the header's integer constants, a lower bound as :attr:`constants_count` is."""
+        return count_of(len(self.families), self.uncounted)
+
+    @property
+    def conflicts_count(self) -> Count:
+        """The number of names defined again with another value: a lower bound when a line that was not read may
+        hold a later definition, or a later definition could not be compared (see :attr:`unread`)."""
+        return count_of(self.conflicts, self._unread_lines() + self._uncompared())
+
+    @property
+    def undecided_count(self) -> Count:
+        """The number of definitions skipped because their value depends on what the view does not decide: a lower
+        bound when a line was not read, or a definition not evaluated for another reason (see :attr:`unread`)."""
+        return count_of(self.skipped.get(UNDECIDED, 0), self._unread_lines() + self._unevaluated(but=UNDECIDED))
+
+    @property
+    def capped(self) -> Tuple[Tuple[str, int], ...]:
+        """``(reason, count)`` of every skip reason of :data:`CAPPED_REASONS` that occurred (a limit or what could
+        not be read skipped lines or definitions that may be, or hold, integer constants: the caller warns about
+        each, counting it in its own unit, see :func:`skip_unit`)."""
+        return tuple((reason, self.skipped[reason]) for reason in sorted(self.skipped)
+                     if reason in CAPPED_REASONS and self.skipped[reason])
+
+    @property
+    def definitions_count(self) -> Count:
+        """The number of ``#define`` directives: a lower bound when a line that could not be read may hold one (see
+        :attr:`unread`)."""
+        return count_of(self.definitions, self._unread_lines())
+
+    @property
+    def unresolved_total(self) -> int:
+        """How many definitions were skipped for a reason that gives examples (every one that is not quiet, and that
+        counts definitions: a line or a comment is no definition)."""
+        return sum(count for reason, count in self.skipped.items()
+                   if reason not in QUIET_REASONS and SKIP_UNITS.get(reason, DEFINITION) == DEFINITION)
 
 
 def _reserved(name: str) -> bool:
@@ -1102,13 +1750,20 @@ def _reserved(name: str) -> bool:
 def collect(table: MacroTable, names: Sequence[str], prefixes: Sequence[str] = (), keep_reserved: bool = False,
             should_cancel: Optional[Callable[[], bool]] = None, skipped: Optional[Dict[str, int]] = None
             ) -> Tuple[List[Tuple[str, int]], Dict[str, int], List[Tuple[str, str]]]:
-    """Evaluate the object-like macros ``names`` of ``table``: ``(constants, skipped, unresolved examples)``."""
+    """Evaluate the object-like macros ``names`` of ``table``: ``(constants, skipped, unresolved examples)``.
+
+    A name longer than :data:`.corpus.MAX_NAME` characters is skipped as
+    :data:`NAME_TOO_LONG` before it is evaluated, so every constant returned
+    is a name the enumeration planner and the corpus accept.  A name that is
+    skipped counts every ``#define`` directive of it under its reason (the
+    unit of a skip count, see :data:`SKIP_REASONS`).
+    """
     counts: Dict[str, int] = skipped if skipped is not None else {}
     constants: List[Tuple[str, int]] = []
     examples: List[Tuple[str, str]] = []
 
     def skip(name: str, reason: str) -> None:
-        counts[reason] = counts.get(reason, 0) + 1
+        counts[reason] = counts.get(reason, 0) + table.directives.get(name, 1)
         if reason not in _QUIET_REASONS and len(examples) < MAX_EXAMPLES:
             examples.append((name, reason))
 
@@ -1120,7 +1775,7 @@ def collect(table: MacroTable, names: Sequence[str], prefixes: Sequence[str] = (
         if macro is None:
             continue
         if not macro.object_like:
-            counts[FUNCTION_LIKE] = counts.get(FUNCTION_LIKE, 0) + 1
+            counts[FUNCTION_LIKE] = counts.get(FUNCTION_LIKE, 0) + table.directives.get(name, 1)
             continue
         if not keep_reserved and _reserved(name):
             skip(name, RESERVED)
@@ -1130,6 +1785,9 @@ def collect(table: MacroTable, names: Sequence[str], prefixes: Sequence[str] = (
             continue
         if not macro.body and not macro.problem:
             skip(name, NO_VALUE)
+            continue
+        if len(name) > MAX_NAME:  # no enumeration member or corpus entry takes it, so it is never evaluated
+            skip(name, NAME_TOO_LONG)
             continue
         if out_of_budget:
             skip(name, WORK_LIMIT)
@@ -1144,16 +1802,23 @@ def collect(table: MacroTable, names: Sequence[str], prefixes: Sequence[str] = (
     return constants, counts, examples
 
 
-def parse_defines(raw: bytes, data_model: str, prefixes: Sequence[str] = (),
+def parse_defines(raw: bytes, data_model: Union[str, Sequence[str]], prefixes: Sequence[str] = (),
                   should_cancel: Optional[Callable[[], bool]] = None, *, family: Optional[str] = None,
-                  stem: str = "IMPORT", keep_reserved: bool = False) -> DefineSet:
+                  stem: str = "IMPORT", keep_reserved: bool = False,
+                  char_signed: Union[bool, Sequence[bool]] = True) -> DefineSet:
     """The integer ``#define`` constants of the header ``raw`` (see the module documentation).
 
     ``prefixes`` keeps only names starting with one of them; ``family``
     puts every constant into one family instead of grouping by the part
     before the first ``_``; ``stem`` names the fallback family
     ``HEADER_<stem>``.  Names reserved for the implementation (``__x``,
-    ``_X``) are skipped unless ``keep_reserved``.
+    ``_X``) are skipped unless ``keep_reserved``.  ``data_model`` is the
+    target's data model, or a sequence of the ones it may have;
+    ``char_signed`` tells whether plain ``char`` is signed on the target
+    (``'\\xff'`` and ``(char)0xff`` are -1 then, 255 otherwise; see
+    :func:`.context.char_signed`), or is a sequence of the possibilities.  A
+    name whose value differs between the possibilities is skipped as
+    :data:`UNDECIDED`.
     """
     if not isinstance(raw, (bytes, bytearray, memoryview)):
         raise TypeError(f"parse_defines needs bytes, not {type(raw).__name__}")
@@ -1162,12 +1827,24 @@ def parse_defines(raw: bytes, data_model: str, prefixes: Sequence[str] = (),
     raw = bytes(raw)
     if len(raw) > MAX_FILE:
         raise LimitError(f"the header is larger than {MAX_FILE} bytes")
-    data, _encoding = decode_header(raw)
-    table = MacroTable(data_model, should_cancel)
+    data, _encoding, bad = decode_header(raw)
+    table = MacroTable(data_model, should_cancel, char_signed)
     skipped: Dict[str, int] = {}
     counter = [0]
-    seen_defines = 0
-    for _number, text in logical_lines(data, skipped, should_cancel, counter):
+    directives = 0  # every #define directive read (for the cancellation checks)
+    seen_defines = 0  # the #define directives that name a macro (also a name defined again)
+    for line in header_lines(data, skipped, should_cancel, counter, bad):
+        if line.text is None:  # what a line that could not be read may define is never taken from a later line
+            kind, name = line.directive
+            if kind == DEFINE and name:
+                table.unread_define(name)
+                seen_defines += 1
+            elif kind == UNDEF:
+                table.undef(name)
+            elif kind == UNTOLD:
+                table.unread_untold()
+            continue
+        text = line.text
         stripped = text.lstrip()
         if not stripped.startswith("#"):
             continue
@@ -1176,8 +1853,10 @@ def parse_defines(raw: bytes, data_model: str, prefixes: Sequence[str] = (),
             name, reason = table.define(directive[6:].lstrip())
             if reason:
                 skipped[reason] = skipped.get(reason, 0) + 1
-            seen_defines += 1
-            if should_cancel is not None and seen_defines % _POLL_DEFINES == 0 and should_cancel():
+            if name is not None:
+                seen_defines += 1
+            directives += 1
+            if should_cancel is not None and directives % _POLL_DEFINES == 0 and should_cancel():
                 raise AnalysisCancelled("cancelled while reading the header")
         elif directive.startswith("undef") and (len(directive) == 5 or directive[5].isspace()):
             table.undef(directive[5:])
@@ -1186,7 +1865,8 @@ def parse_defines(raw: bytes, data_model: str, prefixes: Sequence[str] = (),
     if len(groups) > MAX_FAMILIES:
         raise LimitError(f"the header's constants fall into more than {MAX_FAMILIES} families")
     values = dict(constants)
+    conflicting, unknown = table.conflicts(values)
     families = MappingProxyType({key: tuple((name, values[name]) for name in members)
                                  for key, members in sorted(groups.items())})
     return DefineSet(tuple(constants), families, MappingProxyType(dict(sorted(skipped.items()))), tuple(examples),
-                     table.conflicts, counter[0], len(table.macros), tuple(table.conflict_names))
+                     len(conflicting), counter[0], seen_defines, conflicting[:MAX_EXAMPLES], len(unknown))

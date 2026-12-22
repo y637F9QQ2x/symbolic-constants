@@ -465,13 +465,15 @@ class State:
 
         Each name is checked as :meth:`from_json` checks it (:class:`~.errors.ParseError`).  At most
         :data:`MAX_HEADERS` names are kept, the newest; the names dropped are added to :attr:`headers_dropped`
-        (see :data:`CAP_POLICY`).
+        (see :data:`CAP_POLICY`).  A name imported again moves to the newest end, so the cap drops the enumeration
+        imported longest ago, never one the user has just imported again.
         """
         merged = list(self.headers)
         for name in names:
             _text(name, "an enumeration name")
-            if name not in merged:
-                merged.append(name)
+            if name in merged:
+                merged.remove(name)
+            merged.append(name)
         dropped = tuple(merged[:max(0, len(merged) - MAX_HEADERS)])
         kept = merged[len(dropped):]
         return replace(self, headers=tuple(kept), headers_dropped=self.headers_dropped + dropped)

@@ -30,6 +30,7 @@ from .values import format_value
 
 __all__ = [
     "LINK_PREFIX",
+    "MAX_DECOMPOSITIONS",
     "MAX_LISTED",
     "MAX_TABLE_ROWS",
     "ApplyOutcome",
@@ -58,6 +59,8 @@ MAX_LISTED = 200
 FIRST_SITES = 5
 #: Most equates the Markdown Equates table lists (its plain-text twin lists every one).
 MAX_TABLE_ROWS = MAX_LISTED * 10
+#: Most flag decompositions a lookup lists (one per flag family at most; the rest are counted, never dropped silently).
+MAX_DECOMPOSITIONS = 8
 _MD_SPECIAL = frozenset("\\`*_{}[]()#+-.!|<>~&")
 #: Why the operands of a scan that stopped at its limit are not counted.
 _STOPPED = "the scan stopped at its limit of matching operands"
@@ -421,12 +424,26 @@ def equates_text(state: State, live: Mapping[str, Count], unreadable: Optional[s
     return "\n".join(lines + [_plain(note) for note in notes])
 
 
+def _decomposition_lines(decompositions: Sequence[Candidate], markdown: bool) -> List[str]:
+    """One line per flag decomposition (at most :data:`MAX_DECOMPOSITIONS`, the rest counted): always *a*
+    decomposition, never *the* one (a greedy cover may miss another exact cover of overlapping masks)."""
+    if markdown:
+        rows = [f"- a decomposition: {md_code(display_name(c))} ({md_escape(c.family.name)}; {md_escape(c.source)})"
+                for c in decompositions]
+    else:
+        rows = [f"a decomposition: {_plain(display_name(c))} [{_plain(c.family.name)}; {c.source}]"
+                for c in decompositions]
+    shown, more = capped(rows, MAX_DECOMPOSITIONS, "decomposition")
+    return shown + ([more] if more else [])
+
+
 def lookup_report(value: int, width: int, found: Sequence[Candidate], title: str, total: int,
-                  notes: Sequence[str] = ()) -> str:
+                  notes: Sequence[str] = (), decompositions: Sequence[Candidate] = ()) -> str:
     """The names of a value (``found``, in rank order) out of ``total`` names the searched sources hold.
 
     ``notes`` say what could not be searched; with any of them the counts are lower bounds and the report
-    does not say that no name has the value.
+    does not say that no name has the value.  ``decompositions`` (composite candidates, one per flag family, see
+    :func:`.rank.composite_candidates`) are listed after the names as information only: nothing is applied.
     """
     lines = [f"# {md_escape(title)}", "", f"Names of `{format_value(value, width)}` ({8 * width}-bit), in rank order."]
     lines.append("")
@@ -440,13 +457,17 @@ def lookup_report(value: int, width: int, found: Sequence[Candidate], title: str
         if total > len(found):
             lines += ["", f"{render(count_of(total - len(found), notes))} more names are not listed (setting Names "
                           "listed)."]
+    if decompositions:
+        lines += ["", "Flag decompositions of the value (information only; each is a decomposition the bundled flag "
+                      "family allows, not necessarily the only one):", ""]
+        lines += _decomposition_lines(decompositions, True)
     for note in notes:
         lines += ["", md_escape(note)]
     return "\n".join(lines) + "\n"
 
 
 def lookup_text(value: int, width: int, found: Sequence[Candidate], total: Optional[int] = None,
-                notes: Sequence[str] = ()) -> str:
+                notes: Sequence[str] = (), decompositions: Sequence[Candidate] = ()) -> str:
     """The plain-text twin of :func:`lookup_report`."""
     head = f"{format_value(value, width)}: "
     if not found:
@@ -456,6 +477,7 @@ def lookup_text(value: int, width: int, found: Sequence[Candidate], total: Optio
     parts = [head]
     if total is not None and total > len(found):
         parts.append(f"{render(count_of(total - len(found), notes))} more names are not listed (setting Names listed)")
+    parts += _decomposition_lines(decompositions, False)
     parts += [_plain(note) for note in notes]
     return "; ".join(parts)
 

@@ -64,6 +64,16 @@ def test_headers_are_capped(monkeypatch):
     assert state.headers == ("B", "C", "D")
 
 
+def test_a_reimported_header_name_counts_as_the_newest(monkeypatch):
+    """Importing an enumeration name again moves it to the newest end, so the cap drops the truly oldest import."""
+    monkeypatch.setattr(state_mod, "MAX_HEADERS", 3)
+    state = State().with_headers(["A", "B", "C"]).with_headers(["A"])
+    assert state.headers == ("B", "C", "A") and state.headers_dropped == ()
+    capped = state.with_headers(["D"])
+    assert capped.headers == ("C", "A", "D") and capped.headers_dropped == ("B",)
+    assert State().with_headers(["A", "A"]).headers == ("A",)
+
+
 def test_no_capped_field_of_the_record_drops_anything_silently(monkeypatch):
     """One cap policy for every capped field of the record: a change that would pass the cap of the equates, the
     sites or the stored text is refused, and a list of ranking hints that keeps its newest entries (the header

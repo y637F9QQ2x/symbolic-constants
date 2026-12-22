@@ -78,6 +78,12 @@ def test_hints_name_the_family_that_holds_the_expected_names():
     assert families_for_call("shutdown", 1, "windows") == ("SHUT", "WINSOCK_SHUTDOWN_HOW")
     assert families_for_call("CreateServiceA", 5, "windows") == ("SERVICE_START_TYPE", "SERVICE")
     assert families_for_call("socket", 2, "windows") == ("IPPROTO",) == families_for_call("socket", 2, "linux")
+    assert families_for_call("VirtualAlloc", 3, "windows") == ("PAGE_PROTECTION_FLAGS",)
+    assert families_for_call("VirtualAlloc", 3, "linux") == ()  # type-library enumerations are Windows only
+    assert families_for_call("CreateFileW", 4, "windows") == ("FILE_CREATION_DISPOSITION",)
+    assert families_for_call("RegOpenKeyExA", 3, "windows") == ("REG_SAM_FLAGS",)
+    assert families_for_call("RegOpenKeyExA", 0, "windows") == ("HKEY",)
+    assert normalize_callee("CreateProcessW") == "CreateProcess" and normalize_callee("MessageBoxA") == "MessageBox"
     assert all(name.isupper() or "_" in name for name in TYPELIB_ENUMS)
     assert {family for hinted in API_HINTS.values() for family in hinted} >= TYPELIB_ENUMS
 

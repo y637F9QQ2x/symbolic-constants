@@ -28,8 +28,10 @@ previous displays back.
 The list of names is ranked, because one value can have thousands of names: first the families the surrounding
 call expects (argument 0 of `RegOpenKeyExW` takes `HKEY_*`, `socket` takes `AF_*`, `SOCK_*` and `IPPROTO_*`,
 `mmap` takes `PROT_*` and `MAP_*`, `epoll_ctl` takes `EPOLL_CTL_*`; on Windows the type-library enumerations
-such as `ALG_ID` for `CryptCreateHash` count too), then the families you used recently in this view, then the
-view's enumerations, the type libraries, the bundled set of the view's operating system and architecture, and
+such as `ALG_ID` for `CryptCreateHash`, `PAGE_PROTECTION_FLAGS` for `VirtualAlloc` and `VirtualProtect`, or
+`FILE_SHARE_MODE` for `CreateFile` count too; these hints use the win32metadata enumeration names, and one that
+the view's type libraries do not carry under that name simply ranks nothing), then the families you used
+recently in this view, then the view's enumerations, the type libraries, the bundled set of the view's operating system and architecture, and
 imported headers. The list is filterable as you type.
 
 ## Installation
@@ -39,40 +41,19 @@ Binary Ninja user plugins folder. It needs Binary Ninja 6.0 or later and no othe
 
 ## Usage
 
-Every command is in **Plugins > Symbolic Constants**. All of them run in the background with Cancel, one at a time per
-view, and the changes a command makes to the view's types and displays are one undo step. The stored equates are no
-part of that step, since Binary Ninja's undo does not revert a view's metadata (see The stored equates and Undo). When
-Binary Ninja cannot give a value of the view that a change depends on (the image base where the stored equates are
-placed, the stored equates themselves, or a way to undo the change), the command changes nothing and says so. Every
-change is read back once it is made: an operand's display, an enumeration (its type id, and its members, which must be
-exactly the members it held before the change, unchanged and in order, followed by the new ones), an imported type and
-the stored equates; and once every display is set, each enumeration the report counts an operand as showing the name
-through is read back too and must be as the command read it when it decided on it. When a change does not read back as
-made, or the stored equates changed while the command ran (another command or a script wrote them), every change of
-the command is undone and it says why. The stored equates it wrote are written back first, as they were before the
-command (the last one written first, each read back), and only then does Binary Ninja revert the command's changes of
-types and displays; the revert is read back too: each display the command set is read, and one the revert did not take
-back (Binary Ninja could not undo the step, or did nothing) is set again as the stored equates describe it, and each
-type it defined, extended or imported is read back. When a stored document cannot be written back, it and the ones
-written before it stay as the command wrote them (one of them may hold the one copy left of what failed), and the command's
-changes of the view stay too, as one undo step, so that the view and the stored equates agree. The message then says
-which changes stay and where to see what the stored equates hold, and it says that nothing was changed only when the
-revert was read back. Every read of the view that Binary Ninja cannot give is listed in the log with how
-often it failed in the command (a line logged before the command showed its report or a message says how often so far,
-and is logged again at the end only when it failed again) and is never taken for a missing type, record or display: a
-count it could change reads "at least", and no change of the view is made on it. Each fact a command decides on is
-read once and carried from there: a function's start and architecture (whichever object Binary Ninja hands out for it,
-while Binary Ninja can hash the function, which it does from its start, architecture and platform), the functions at
-an address (kept for up to 4,096 addresses per command), the view's platform, architecture and address size, how the
-chosen enumeration of a name stands to it, and the stored equates (read again only to make sure they did not change
-before they are replaced). So no decision rests on two answers to one question. An answer that there is nothing (no
-type of a name, no function at an address, no stored equates) frees a name, lets a recorded operand go or lets the
-stored equates be written over only when a second, independent read agrees. The functions at an address count as all
-the functions there only when the basic blocks there belong to exactly those functions (each block's function read and
-told apart); otherwise an operand there may be missing, counts over it read "at least", and no recorded operand there
-is taken out of the record on that listing. Binary Ninja keeps one function per platform at a start: two functions of
-one command with the same start and architecture cannot be told apart, so their operands are treated like those of a
-function whose start or architecture cannot be read (see How a name is shown).
+Every command is in **Plugins > Symbolic Constants**:
+
+| Command | What it does |
+|---|---|
+| Name Constant... | On an instruction: choose an integer operand at the cursor, a name for its value and where to apply it (this operand, the function or the program). |
+| Name Constant in Selection... | The same for one of the values of the selected code (the selection or the program). |
+| Look Up Value... | A report of the known names of a value you type and, for information, a decomposition per flag family. It changes nothing. |
+| Show Equates Table | The names applied in this view, how many operands each was applied to and how many still show it. |
+| Remove Equate... | Puts back the previous display of every operand that still shows a name, and takes the name out of the record. |
+| Import #define Constants from Header... | Turns the integer `#define` lines of a C header into enumerations. |
+
+What every command guarantees about cancelling, undo, reads that fail, read-back and the stored equates is in
+[Safety, undo and read-back](#safety-undo-and-read-back). The details of each command follow.
 
 - **Plugins > Symbolic Constants > Name Constant...** (on an instruction): lists the integer operands at the
   cursor (several on one line, memory displacements such as `[rbp-0x8]`, and the constants of the High Level IL
@@ -99,7 +80,11 @@ function whose start or architecture cannot be read (see How a name is shown).
   and how many more there are. It changes nothing. When a source of names was not searched in full (the bundled
   constants could not be loaded or are not searched for the view's platform, the view's platform or architecture,
   its enumerations or its type libraries could not be read, or a limit was reached), the report says so in a note,
-  never says that no name has the value, and the number of names not listed reads "at least".
+  never says that no name has the value, and the number of names not listed reads "at least". For information, the
+  report also lists a decomposition of the value into flags for each bundled flag family of the view's operating
+  system that covers it exactly (`3` on Linux: `PROT_READ|PROT_WRITE`, among others), at most 8 of them, and says
+  how many more there are. Each is one decomposition, and others may exist (flags whose masks overlap, such as
+  `O_ACCMODE`, can allow several), and none is offered as a name (see Limitations).
 - **Plugins > Symbolic Constants > Show Equates Table**: every name applied in this view with its value, family,
   enumeration (as it is named now, and as it was recorded when it was renamed since), the number of operands it was
   applied to (an operand two functions hold counts once in each, and an operand whose disassembly and IL displays the
@@ -176,11 +161,48 @@ function whose start or architecture cannot be read (see How a name is shown).
   macro definitions, integer constants and families, and the names defined again with another value) reads "at least"
   for those reasons alone. The stored equates keep the names of up to 4,096 enumerations made by imports (they rank as
   header sources); an import that passes that number drops the oldest of them, which rank as the view's from then on,
-  and the log warns and the report says so. A definition whose value depends on what the view does not
-  decide (the data model, from its address size and platform, or the signedness of plain `char`, from its platform and
+  and the log warns and the report says so. An enumeration imported again counts as the newest. A definition whose
+  value depends on what the view does not decide (the data model, from its address size and platform, or the signedness of plain `char`, from its platform and
   architecture; a raw view has neither, and Binary Ninja may not give them) is evaluated for every possibility and
   skipped with the reason when the values differ, so no value is written from a guess; the other definitions are
   imported.
+
+### Safety, undo and read-back
+
+Commands run in the background with Cancel, one at a time per
+view, and the changes a command makes to the view's types and displays are one undo step. The stored equates are no
+part of that step, since Binary Ninja's undo does not revert a view's metadata (see The stored equates and Undo). When
+Binary Ninja cannot give a value of the view that a change depends on (the image base where the stored equates are
+placed, the stored equates themselves, or a way to undo the change), the command changes nothing and says so. Every
+change is read back once it is made: an operand's display, an enumeration (its type id, and its members, which must be
+exactly the members it held before the change, unchanged and in order, followed by the new ones), an imported type and
+the stored equates; and once every display is set, each enumeration the report counts an operand as showing the name
+through is read back too and must be as the command read it when it decided on it. When a change does not read back as
+made, or the stored equates changed while the command ran (another command or a script wrote them), every change of
+the command is undone and it says why. The stored equates it wrote are written back first, as they were before the
+command (the last one written first, each read back), and only then does Binary Ninja revert the command's changes of
+types and displays; the revert is read back too: each display the command set is read, and one the revert did not take
+back (Binary Ninja could not undo the step, or did nothing) is set again as the stored equates describe it, and each
+type it defined, extended or imported is read back. When a stored document cannot be written back, it and the ones
+written before it stay as the command wrote them (one of them may hold the one copy left of what failed), and the command's
+changes of the view stay too, as one undo step, so that the view and the stored equates agree. The message then says
+which changes stay and where to see what the stored equates hold, and it says that nothing was changed only when the
+revert was read back. Every read of the view that Binary Ninja cannot give is listed in the log with how
+often it failed in the command (a line logged before the command showed its report or a message says how often so far,
+and is logged again at the end only when it failed again) and is never taken for a missing type, record or display: a
+count it could change reads "at least", and no change of the view is made on it. Each fact a command decides on is
+read once and carried from there: a function's start and architecture (whichever object Binary Ninja hands out for it,
+while Binary Ninja can hash the function, which it does from its start, architecture and platform), the functions at
+an address (kept for up to 4,096 addresses per command), the view's platform, architecture and address size, how the
+chosen enumeration of a name stands to it, and the stored equates (read again only to make sure they did not change
+before they are replaced). So no decision rests on two answers to one question. An answer that there is nothing (no
+type of a name, no function at an address, no stored equates) frees a name, lets a recorded operand go or lets the
+stored equates be written over only when a second, independent read agrees. The functions at an address count as all
+the functions there only when the basic blocks there belong to exactly those functions (each block's function read and
+told apart); otherwise an operand there may be missing, counts over it read "at least", and no recorded operand there
+is taken out of the record on that listing. Binary Ninja keeps one function per platform at a start: two functions of
+one command with the same start and architecture cannot be told apart, so their operands are treated like those of a
+function whose start or architecture cannot be read (see How a name is shown).
 
 ### How a name is shown
 
@@ -323,7 +345,8 @@ out of range at the nearest limit), and the log says so at every command.
   32-bit targets `SO_RCVTIMEO`, `SO_SNDTIMEO` and `SO_TIMESTAMP*` (musl uses 64-bit time there). `SIGRTMIN` and
   `SIGRTMAX` are not included.
 - Names made of several flags (`PROT_READ|PROT_WRITE`) are not offered: an enumeration display shows one member
-  per operand, and whether Binary Ninja renders an OR of members has not been confirmed yet.
+  per operand, and whether Binary Ninja renders an OR of members has not been confirmed yet. The Look Up Value...
+  report lists such decompositions as information only.
 - A constant that analysis folded into an expression, and that is no operand of any instruction, cannot be shown as
   a name; the command says so and changes nothing. The Name Constant... report counts the High Level IL constants
   of the chosen value at the cursor's line that are not displayable: every integer or possible address token there

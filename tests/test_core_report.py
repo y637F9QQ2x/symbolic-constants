@@ -240,6 +240,24 @@ def test_lookup_report():
     assert lookup_text(0x80000002, 4, found) == "0x80000002: HKEY_LOCAL_MACHINE [HKEY; bundled]"
 
 
+def test_lookup_lists_decompositions_as_information_and_counts_the_ones_it_cuts():
+    flags = Family("bundled:linux:PROT", "PROT", "prot", "linux", True, "bundled")
+    one = Candidate("PROT_READ|PROT_WRITE", 3, flags, "bundled", ("PROT_READ", "PROT_WRITE"))
+    found = [Candidate("HKEY_LOCAL_MACHINE", -2147483646, FAMILY, "bundled")]
+    markdown = lookup_report(3, 4, found, "Look up", 1, (), [one])
+    assert "- a decomposition: `PROT_READ|PROT_WRITE` (PROT; bundled)" in markdown
+    assert "not necessarily the only one" in markdown and "more decomposition" not in markdown
+    assert lookup_text(3, 4, [], 0, (), [one]) == (
+        "0x3: no known name; a decomposition: PROT_READ|PROT_WRITE [PROT; bundled]")
+    many = [one] * (report.MAX_DECOMPOSITIONS + 2)
+    markdown = lookup_report(3, 4, [], "Look up", 0, (), many)
+    assert markdown.count("a decomposition:") == report.MAX_DECOMPOSITIONS and "and 2 more decompositions" in markdown
+    text = lookup_text(3, 4, [], 0, ["note"], many)
+    assert text.count("a decomposition:") == report.MAX_DECOMPOSITIONS
+    assert text.endswith("; and 2 more decompositions; note")
+    assert lookup_report(3, 4, found, "t", 1) == lookup_report(3, 4, found, "t", 1, (), ())  # none: unchanged
+
+
 def test_import_report():
     raw = b"#define A_ONE 1\n#define A_TWO 2\n#define BAD (1/0)\n#define X 1\n#define X 2\n"
     define_set = parse_defines(raw, "LP64")

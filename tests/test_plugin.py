@@ -326,6 +326,27 @@ def test_look_up_value_invalid_input_and_cancel():
     assert task.completed and "No known name" in bn.REPORTS[-1][2]
 
 
+def test_look_up_lists_flag_decompositions_as_information_only():
+    """Look Up Value lists a decomposition per bundled flag family of the view's system (never applied)."""
+    bv = make_view("linux-x86_64")
+    bn.STATE["ui"] = True
+    answer(("get_text_line_input", "3"))
+    task = plugin.look_up_value(bv)
+    assert task.completed and not bv._displays
+    names = {c.family.name: c.name for c in task.decompositions}
+    assert names["PROT"] == "PROT_READ|PROT_WRITE"
+    assert all(c.family.os == "linux" for c in task.decompositions)
+    _view, _title, markdown, plaintext = bn.REPORTS[-1]
+    assert "a decomposition: `PROT_READ|PROT_WRITE` (PROT; bundled)" in markdown
+    assert "not necessarily the only one" in markdown and "the decomposition" not in markdown
+    assert "more decomposition" in markdown  # more flag families than the listed ones: counted, not dropped
+    assert "a decomposition: PROT_READ|PROT_WRITE [PROT; bundled]" in plaintext
+    windows, _func, _other = windows_view()
+    answer(("get_text_line_input", "0x80000002"))
+    assert plugin.look_up_value(windows).decompositions == ()
+    assert "decomposition" not in bn.REPORTS[-1][2]
+
+
 def test_look_up_on_another_platform_explains_the_missing_bundled_set():
     bv = make_view("efi-x86_64")
     answer(("get_text_line_input", "0x80000002"))

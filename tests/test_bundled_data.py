@@ -143,6 +143,23 @@ def test_hints_rank_the_expected_bundled_name_first(callee, index, value, os, ar
     ("InternetOpenW", 1, 0, "INTERNET_ACCESS_TYPE", [("INTERNET_OPEN_TYPE_PRECONFIG", 0)],
      "INTERNET_OPEN_TYPE_PRECONFIG"),
     ("CreateServiceW", 5, 2, "SERVICE_START_TYPE", [("SERVICE_AUTO_START", 2)], "SERVICE_AUTO_START"),
+    ("VirtualAlloc", 2, 0x2000, "VIRTUAL_ALLOCATION_TYPE", [("MEM_COMMIT", 0x1000), ("MEM_RESERVE", 0x2000),
+                                                             ("MEM_RESET", 0x80000)], "MEM_RESERVE"),
+    ("VirtualAlloc", 3, 0x40, "PAGE_PROTECTION_FLAGS", [("PAGE_EXECUTE_READWRITE", 0x40)], "PAGE_EXECUTE_READWRITE"),
+    ("VirtualAllocEx", 3, 0x1000, "VIRTUAL_ALLOCATION_TYPE", [("MEM_COMMIT", 0x1000)], "MEM_COMMIT"),
+    ("VirtualAllocEx", 4, 0x40, "PAGE_PROTECTION_FLAGS", [("PAGE_EXECUTE_READWRITE", 0x40)], "PAGE_EXECUTE_READWRITE"),
+    ("VirtualProtect", 2, 0x20, "PAGE_PROTECTION_FLAGS", [("PAGE_EXECUTE_READ", 0x20)], "PAGE_EXECUTE_READ"),
+    ("__imp_VirtualProtectEx", 3, 0x4, "PAGE_PROTECTION_FLAGS", [("PAGE_READWRITE", 0x4)], "PAGE_READWRITE"),
+    ("CreateFileW", 1, 0x80000000, "FILE_ACCESS_RIGHTS", [("GENERIC_READ", 0x80000000)], "GENERIC_READ"),
+    ("CreateFileA", 2, 1, "FILE_SHARE_MODE", [("FILE_SHARE_READ", 1), ("FILE_SHARE_WRITE", 2)], "FILE_SHARE_READ"),
+    ("CreateFileW", 4, 3, "FILE_CREATION_DISPOSITION", [("OPEN_EXISTING", 3)], "OPEN_EXISTING"),
+    ("CreateFileW", 5, 0x80, "FILE_FLAGS_AND_ATTRIBUTES", [("FILE_ATTRIBUTE_NORMAL", 0x80)], "FILE_ATTRIBUTE_NORMAL"),
+    ("OpenProcess", 0, 0x1FFFFF, "PROCESS_ACCESS_RIGHTS", [("PROCESS_ALL_ACCESS", 0x1FFFFF)], "PROCESS_ALL_ACCESS"),
+    ("CreateProcessW", 5, 4, "PROCESS_CREATION_FLAGS", [("CREATE_SUSPENDED", 4)], "CREATE_SUSPENDED"),
+    ("LoadLibraryExW", 2, 2, "LOAD_LIBRARY_FLAGS", [("LOAD_LIBRARY_AS_DATAFILE", 2)], "LOAD_LIBRARY_AS_DATAFILE"),
+    ("MessageBoxA", 3, 0x10, "MESSAGEBOX_STYLE", [("MB_ICONHAND", 0x10)], "MB_ICONHAND"),
+    ("ShowWindow", 1, 0, "SHOW_WINDOW_CMD", [("SW_HIDE", 0)], "SW_HIDE"),
+    ("RegOpenKeyExW", 3, 0x20019, "REG_SAM_FLAGS", [("KEY_READ", 0x20019)], "KEY_READ"),
 ])
 def test_windows_hints_rank_the_type_library_enumeration_first(callee, index, value, enum, members, expected):
     """The Windows type-library enumerations a hint names (as Binary Ninja's type libraries call them) lead."""

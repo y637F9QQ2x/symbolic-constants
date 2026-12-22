@@ -131,15 +131,21 @@ def candidates(corpus: Corpus, value: int, width: int, os: Optional[str], arch: 
 
 def composite_candidates(corpus: Corpus, value: int, width: int, os: Optional[str], arch: ArchSpec,
                          recent: Sequence[str] = (), hints: Sequence[str] = ()) -> Tuple[Candidate, ...]:
-    """``A|B|...`` names of ``value`` from every flag family of ``os`` that covers it exactly."""
+    """``A|B|...`` names of ``value`` from every flag family of ``os`` that covers it exactly (one per family).
+
+    Each is *a* cover the greedy search of :func:`decompose_flags` found, not necessarily the only one (members
+    whose masks overlap, such as ``O_ACCMODE``, can allow several).  The constants are read in one pass.
+    """
+    flag_families = {family.id: family for family in corpus.families.values()
+                     if family.flags and family.os in ("any", os)}
+    members_of: Dict[str, List[Tuple[str, int]]] = {family_id: [] for family_id in flag_families}
+    for c in corpus.constants:
+        family = flag_families.get(c.family)
+        if family is not None and c.for_arch(arch_for(arch, family.os)) and fits(c.value, width):
+            members_of[c.family].append((c.name, to_unsigned(c.value, width)))
     out: List[Candidate] = []
-    for family in corpus.families.values():
-        if not family.flags or (family.os not in ("any", os)):
-            continue
-        tag = arch_for(arch, family.os)
-        members = [(c.name, to_unsigned(c.value, width)) for c in corpus.constants
-                   if c.family == family.id and c.for_arch(tag) and fits(c.value, width)]
-        parts = decompose_flags(value, members, width)
+    for family_id, family in flag_families.items():
+        parts = decompose_flags(value, members_of[family_id], width)
         if parts is None:
             continue
         tier = _tier(family, os, tuple(recent), tuple(hints), False) or (TIER_BUNDLED, 0)

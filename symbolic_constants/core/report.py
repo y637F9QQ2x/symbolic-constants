@@ -47,6 +47,7 @@ __all__ = [
     "lookup_text",
     "md_code",
     "md_escape",
+    "mixed_family_note",
     "remove_report",
     "remove_title",
     "render",
@@ -442,6 +443,12 @@ def undecomposed_note(family: str, members: int, most: int) -> str:
     """Why the flag family ``family`` was not decomposed: it has more than ``most`` members (see
     :func:`.rank.composite_candidates`)."""
     return f"The flag family {family} has {limit(members)} members, over the limit of {limit(most)}: not decomposed."
+
+
+def mixed_family_note(family: str, reason: str) -> str:
+    """Why the bundled flag family ``family``, whose members cover the value, was not decomposed (see
+    :data:`.rank.NOT_DECOMPOSED`)."""
+    return f"The flag family {family} is not decomposed: {reason}."
 
 
 def lookup_report(value: int, width: int, found: Sequence[Candidate], title: str, total: int,

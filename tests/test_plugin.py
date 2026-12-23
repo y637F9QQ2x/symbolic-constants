@@ -343,21 +343,28 @@ def test_look_up_lists_flag_decompositions_as_information_only():
     assert "more decomposition" in markdown  # more flag families than the listed ones: counted, not dropped
     assert "a decomposition: PROT_READ|PROT_WRITE [PROT; bundled]" in plaintext
     windows, _func, _other = windows_view()
-    answer(("get_text_line_input", "0x80000002"))  # the Windows CRYPT flags (319 members) cover it too
-    assert [c.family.name for c in plugin.look_up_value(windows).decompositions] == ["CRYPT"]
+    answer(("get_text_line_input", "0x80000002"))  # HKLM: the Windows CRYPT members cover it, but mix unrelated sets
+    assert plugin.look_up_value(windows).decompositions == ()
+    assert "The flag family CRYPT is not decomposed" in bn.REPORTS[-1][2]
     answer(("get_text_line_input", "1"))  # one flag is a plain name, no decomposition
     assert plugin.look_up_value(windows).decompositions == ()
     assert "decomposition" not in bn.REPORTS[-1][2]
 
 
-def test_look_up_decomposes_the_windows_crypt_flags_and_logs_the_cut_ones():
-    """The Windows CRYPT flag family (319 members) is decomposed; decompositions past the report's list are logged."""
+def test_look_up_names_the_windows_crypt_flags_as_not_decomposed_and_logs_the_cut_ones():
+    """The Windows CRYPT flag family mixes unrelated flag sets: it is named as not decomposed, never ORed (0x101 is
+    no CRYPT_ASN_ENCODING|CRYPT_ARCHIVE); decompositions past the report's list are logged."""
     windows, _func, _other = windows_view()
     bn.STATE["ui"] = True
-    answer(("get_text_line_input", "0x80800"))
-    task = plugin.look_up_value(windows)
-    assert task.completed and [c.family.name for c in task.decompositions] == ["CRYPT"]
-    assert "(CRYPT; bundled)" in bn.REPORTS[-1][2] and "not decomposed" not in bn.REPORTS[-1][2]
+    for value in ("0x80800", "0x101", "0xC0000000"):
+        answer(("get_text_line_input", value))
+        task = plugin.look_up_value(windows)
+        assert task.completed and task.decompositions == ()
+        _view, _title, markdown, plaintext = bn.REPORTS[-1]
+        assert "(CRYPT; bundled)" not in markdown and "[CRYPT; bundled]" not in plaintext
+        assert "The flag family CRYPT is not decomposed: its members are several unrelated flag sets" in plaintext
+        assert "The flag family CRYPT is not decomposed" in markdown and "over the limit" not in plaintext
+    assert not any("CRYPT" in text for _level, text, _g in bn.LOG)  # a design choice, not a cut: no warning
     bv = make_view("linux-x86_64")
     answer(("get_text_line_input", "3"))
     task = plugin.look_up_value(bv)

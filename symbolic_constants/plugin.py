@@ -47,7 +47,7 @@ from .core.rank import Candidate, candidates, composite_candidates, label, safe_
 from .core.reads import describe_error
 from .core.report import (MAX_DECOMPOSITIONS, MAX_LISTED, ApplyOutcome, apply_report, apply_text, capped,
                           equates_table, equates_text, import_report, import_text, limit, lookup_report, lookup_text,
-                          remove_report, render, undecomposed_note)
+                          mixed_family_note, remove_report, render, undecomposed_note)
 from .core.sites import MAX_VALUES, count_same_value, distinct_values, match_sites, same_value
 from .core import state as state_mod
 from .core.state import State, StateTooLarge
@@ -557,11 +557,13 @@ class LookupTask(_Task):
                                state.recent, (), sources.include_other_os, 1 << 30))
         # Information only (OFFER_COMPOSITES stays off: nothing here is applied to an operand).
         oversized: List[Tuple[str, int]] = []
+        mixed: List[Tuple[str, str]] = []
         self.decompositions = composite_candidates(sources.corpus, self.value, width, sources.os,
-                                                   self._info().arch_tags, state.recent, (), oversized)
+                                                   self._info().arch_tags, state.recent, (), oversized, mixed)
         undecomposed = [undecomposed_note(name, members, rank_mod.MAX_FLAG_MEMBERS) for name, members in oversized]
         for note in undecomposed:
             adapter.log("warn", note)
+        undecomposed += [mixed_family_note(name, reason) for name, reason in mixed]
         if len(self.decompositions) > MAX_DECOMPOSITIONS:
             cut = self.decompositions[MAX_DECOMPOSITIONS:]
             adapter.log("warn", f"the report lists {MAX_DECOMPOSITIONS} flag decompositions and leaves out "

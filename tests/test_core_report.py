@@ -258,6 +258,13 @@ def test_lookup_lists_decompositions_as_information_and_counts_the_ones_it_cuts(
     assert lookup_report(3, 4, found, "t", 1) == lookup_report(3, 4, found, "t", 1, (), ())  # none: unchanged
 
 
+def test_lookup_names_a_mixed_flag_family_it_did_not_decompose():
+    note = report.mixed_family_note("CRYPT", "its members are several unrelated flag sets")
+    assert note == "The flag family CRYPT is not decomposed: its members are several unrelated flag sets."
+    assert md_escape(note) in lookup_report(3, 4, [], "Look up", 0, (), (), [note])
+    assert lookup_text(3, 4, [], 0, (), (), [note]) == f"0x3: no known name; {note}"
+
+
 def test_lookup_names_the_flag_families_it_did_not_decompose():
     note = report.undecomposed_note("CRYPT", 5000, 4096)
     assert note == "The flag family CRYPT has 5,000 members, over the limit of 4,096: not decomposed."

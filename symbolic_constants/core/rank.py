@@ -26,6 +26,7 @@ __all__ = [
     "LABEL_LIMIT",
     "MAX_FLAG_MEMBERS",
     "MAX_FLAG_PARTS",
+    "NOT_DECOMPOSED",
     "OFFER_COMPOSITES",
     "TIER_BUNDLED",
     "TIER_HEADER",
@@ -62,6 +63,13 @@ MAX_FLAG_PARTS = 16
 #: above the largest bundled flag family (Windows ``CRYPT``, 319 members).  A family over it is named to the caller
 #: (see :func:`composite_candidates`), never dropped silently.
 MAX_FLAG_MEMBERS = 4096
+#: Bundled flag families that are no one flag set but several unrelated ones under one prefix, with the reason: an
+#: OR of their members mixes the sets (``CRYPT_ASN_ENCODING|CRYPT_ARCHIVE`` is an encoding type and a key flag), so
+#: they are not decomposed, and :func:`composite_candidates` names each one whose members would have covered the value.
+NOT_DECOMPOSED: Mapping[str, str] = MappingProxyType({
+    "CRYPT": "its members are several unrelated flag sets (encoding types, key, OID, message and retrieval flags), "
+             "so an OR of them has no meaning",
+})
 LABEL_LIMIT = 120
 
 #: Members of bundled flag families that are no flag bit (masks, shift counts, request codes, handles and magic
@@ -159,15 +167,17 @@ def candidates(corpus: Corpus, value: int, width: int, os: Optional[str], arch: 
 
 def composite_candidates(corpus: Corpus, value: int, width: int, os: Optional[str], arch: ArchSpec,
                          recent: Sequence[str] = (), hints: Sequence[str] = (),
-                         oversized: Optional[List[Tuple[str, int]]] = None) -> Tuple[Candidate, ...]:
+                         oversized: Optional[List[Tuple[str, int]]] = None,
+                         not_decomposed: Optional[List[Tuple[str, str]]] = None) -> Tuple[Candidate, ...]:
     """``A|B|...`` names of ``value`` from every flag family of ``os`` that the greedy search covers exactly (one per
     family).
 
     Each is *a* cover the greedy search of :func:`decompose_flags` found, not necessarily the only one (members
     whose masks overlap can allow several, and a family whose members overlap may cover the value without the greedy
     search finding it).  A family with more than :data:`MAX_FLAG_MEMBERS` members is not decomposed: ``oversized``
-    (when given) is told ``(family name, member count)`` of each, so the caller can say so.  The constants are read
-    in one pass.
+    (when given) is told ``(family name, member count)`` of each, so the caller can say so.  Nor is a bundled family
+    of :data:`NOT_DECOMPOSED`: ``not_decomposed`` (when given) is told ``(family name, reason)`` of each one whose
+    members cover the value.  The constants are read in one pass.
     """
     flag_families = {family.id: family for family in corpus.families.values()
                      if family.flags and family.os in ("any", os)}
@@ -184,6 +194,10 @@ def composite_candidates(corpus: Corpus, value: int, width: int, os: Optional[st
             continue
         parts = decompose_flags(value, members_of[family_id], width, family.name)
         if parts is None:
+            continue
+        if family.source == "bundled" and family.name in NOT_DECOMPOSED:
+            if not_decomposed is not None:
+                not_decomposed.append((family.name, NOT_DECOMPOSED[family.name]))
             continue
         tier = _tier(family, os, tuple(recent), tuple(hints), False) or (TIER_BUNDLED, 0)
         out.append(Candidate("|".join(parts), to_unsigned(value, width), family, family.source, parts, tier[0],

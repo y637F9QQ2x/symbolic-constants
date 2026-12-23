@@ -86,7 +86,9 @@ What every command guarantees about cancelling, undo, reads that fail, read-back
   others), at most 8 of them, and says how many more there are (the log names their families). Each is one
   decomposition, and others may exist (flags whose masks overlap can allow several); a family whose members overlap
   may cover the value without being listed. A family with more than 4,096 members is not decomposed, and a note
-  names it. A decomposition leaves out the members that are no flag bit (masks such as `O_ACCMODE`, `dlinfo`
+  names it. Nor is the Windows `CRYPT_*` family, whose members are several unrelated flag sets under one prefix (an
+  OR of an encoding type and a key flag has no meaning): when its members cover the value, a note says it was not
+  decomposed. A decomposition leaves out the members that are no flag bit (masks such as `O_ACCMODE`, `dlinfo`
   requests such as `RTLD_DI_LINKMAP`, shift counts), takes one value of a multi-bit field (the access mode of
   `O_*`, the file type of `S_IF*`) and prefers the usual name to a legacy alias (`O_NONBLOCK`, not `O_NDELAY`). None
   is offered as a name (see Limitations).

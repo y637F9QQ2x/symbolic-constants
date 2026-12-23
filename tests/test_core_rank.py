@@ -167,6 +167,37 @@ def test_decompositions_of_the_bundled_linux_flags_are_meaningful():
     assert "STAT" not in by_family(0x6000) and "AT" not in by_family(0x6000)
 
 
+def test_the_windows_crypt_grab_bag_is_named_not_decomposed():
+    """CRYPT holds unrelated flag sets under one prefix: its covers (HKLM 0x80000002 as
+    CRYPT_CACHE_ONLY_RETRIEVAL|CRYPT_OID_DISABLE_SEARCH_DS_FLAG) are no decomposition."""
+    from pathlib import Path
+
+    from symbolic_constants.core.corpus import load_bundled
+
+    data = Path(rank.__file__).resolve().parents[1] / "data" / "constants.json.gz"
+    bundled = load_bundled(data.read_bytes())
+    for value in (0x80000002, 0x101, 0xC0000000, 0x80800):
+        mixed = []
+        found = composite_candidates(bundled, value, 4, "windows", "x64", not_decomposed=mixed)
+        assert "CRYPT" not in {c.family.name for c in found}
+        assert mixed == [("CRYPT", rank.NOT_DECOMPOSED["CRYPT"])]
+        assert composite_candidates(bundled, value, 4, "windows", "x64") == found  # without a list it still skips
+    mixed = []
+    assert composite_candidates(bundled, 0x10, 4, "windows", "x64", not_decomposed=mixed) == () and mixed == []
+    found = composite_candidates(bundled, 3, 4, "windows", "x64", not_decomposed=mixed)
+    assert [c.name for c in found] == ["SC_MANAGER_CONNECT|SC_MANAGER_CREATE_SERVICE"] and mixed == []
+
+
+def test_only_the_bundled_crypt_family_is_held_back():
+    """A CRYPT enumeration of the view or a header is the user's own flag set: it is still decomposed."""
+    flags = Family("view:CRYPT", "CRYPT", "CRYPT", "any", True, "view")
+    own = build([flags], [Constant("CRYPT_A", 1, flags.id), Constant("CRYPT_B", 2, flags.id)])
+    mixed = []
+    assert [c.name for c in composite_candidates(own, 3, 4, "windows", "x64", not_decomposed=mixed)] == [
+        "CRYPT_A|CRYPT_B"]
+    assert mixed == []
+
+
 def test_a_flag_family_over_the_member_limit_is_named_not_dropped_silently(monkeypatch):
     monkeypatch.setattr(rank, "MAX_FLAG_MEMBERS", 2)
     oversized = []

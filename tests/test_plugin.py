@@ -9,6 +9,7 @@ import pytest
 
 from symbolic_constants import bn_adapter as adapter
 from symbolic_constants import plugin
+from symbolic_constants.core import rank, report
 from symbolic_constants.core import state as state_mod
 from symbolic_constants.core.config import key
 from symbolic_constants.core.counts import exactly
@@ -342,9 +343,40 @@ def test_look_up_lists_flag_decompositions_as_information_only():
     assert "more decomposition" in markdown  # more flag families than the listed ones: counted, not dropped
     assert "a decomposition: PROT_READ|PROT_WRITE [PROT; bundled]" in plaintext
     windows, _func, _other = windows_view()
-    answer(("get_text_line_input", "0x80000002"))
+    answer(("get_text_line_input", "0x80000002"))  # the Windows CRYPT flags (319 members) cover it too
+    assert [c.family.name for c in plugin.look_up_value(windows).decompositions] == ["CRYPT"]
+    answer(("get_text_line_input", "1"))  # one flag is a plain name, no decomposition
     assert plugin.look_up_value(windows).decompositions == ()
     assert "decomposition" not in bn.REPORTS[-1][2]
+
+
+def test_look_up_decomposes_the_windows_crypt_flags_and_logs_the_cut_ones():
+    """The Windows CRYPT flag family (319 members) is decomposed; decompositions past the report's list are logged."""
+    windows, _func, _other = windows_view()
+    bn.STATE["ui"] = True
+    answer(("get_text_line_input", "0x80800"))
+    task = plugin.look_up_value(windows)
+    assert task.completed and [c.family.name for c in task.decompositions] == ["CRYPT"]
+    assert "(CRYPT; bundled)" in bn.REPORTS[-1][2] and "not decomposed" not in bn.REPORTS[-1][2]
+    bv = make_view("linux-x86_64")
+    answer(("get_text_line_input", "3"))
+    task = plugin.look_up_value(bv)
+    assert len(task.decompositions) > report.MAX_DECOMPOSITIONS
+    cut = [c.family.name for c in task.decompositions[report.MAX_DECOMPOSITIONS:]]
+    assert any(level == "warn" and "leaves out" in text and ", ".join(cut) in text for level, text, _g in bn.LOG)
+
+
+def test_look_up_names_a_flag_family_over_the_member_limit(monkeypatch):
+    windows, _func, _other = windows_view()
+    bn.STATE["ui"] = True
+    monkeypatch.setattr(rank, "MAX_FLAG_MEMBERS", 300)
+    answer(("get_text_line_input", "0x80800"))
+    task = plugin.look_up_value(windows)
+    assert task.completed and task.decompositions == ()
+    _view, _title, markdown, plaintext = bn.REPORTS[-1]
+    assert "The flag family CRYPT has 319 members, over the limit of 300: not decomposed" in plaintext
+    assert "The flag family CRYPT has 319 members" in markdown
+    assert any(level == "warn" and "CRYPT has 319 members" in text for level, text, _g in bn.LOG)
 
 
 def test_look_up_on_another_platform_explains_the_missing_bundled_set():

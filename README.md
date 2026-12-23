@@ -47,9 +47,9 @@ Every command is in **Plugins > Symbolic Constants**:
 |---|---|
 | Name Constant... | On an instruction: choose an integer operand at the cursor, a name for its value and where to apply it (this operand, the function or the program). |
 | Name Constant in Selection... | The same for one of the values of the selected code (the selection or the program). |
-| Look Up Value... | A report of the known names of a value you type and, for information, a decomposition per flag family. It changes nothing. |
+| Look Up Value... | A report of the known names of a value you type and, for information, flag decompositions of it. It changes nothing. |
 | Show Equates Table | The names applied in this view, how many operands each was applied to and how many still show it. |
-| Remove Equate... | Puts back the previous display of every operand that still shows a name, and takes the name out of the record. |
+| Remove Equate... | Choose a name; puts back the previous display of every operand that still shows it, and takes it out of the record. |
 | Import #define Constants from Header... | Turns the integer `#define` lines of a C header into enumerations. |
 
 What every command guarantees about cancelling, undo, reads that fail, read-back and the stored equates is in
@@ -82,9 +82,14 @@ What every command guarantees about cancelling, undo, reads that fail, read-back
   its enumerations or its type libraries could not be read, or a limit was reached), the report says so in a note,
   never says that no name has the value, and the number of names not listed reads "at least". For information, the
   report also lists a decomposition of the value into flags for each bundled flag family of the view's operating
-  system that covers it exactly (`3` on Linux: `PROT_READ|PROT_WRITE`, among others), at most 8 of them, and says
-  how many more there are. Each is one decomposition, and others may exist (flags whose masks overlap, such as
-  `O_ACCMODE`, can allow several), and none is offered as a name (see Limitations).
+  system that the greedy cover of this plugin decomposes exactly (`3` on Linux: `PROT_READ|PROT_WRITE`, among
+  others), at most 8 of them, and says how many more there are (the log names their families). Each is one
+  decomposition, and others may exist (flags whose masks overlap can allow several); a family whose members overlap
+  may cover the value without being listed. A family with more than 4,096 members is not decomposed, and a note
+  names it. A decomposition leaves out the members that are no flag bit (masks such as `O_ACCMODE`, `dlinfo`
+  requests such as `RTLD_DI_LINKMAP`, shift counts), takes one value of a multi-bit field (the access mode of
+  `O_*`, the file type of `S_IF*`) and prefers the usual name to a legacy alias (`O_NONBLOCK`, not `O_NDELAY`). None
+  is offered as a name (see Limitations).
 - **Plugins > Symbolic Constants > Show Equates Table**: every name applied in this view with its value, family,
   enumeration (as it is named now, and as it was recorded when it was renamed since), the number of operands it was
   applied to (an operand two functions hold counts once in each, and an operand whose disassembly and IL displays the

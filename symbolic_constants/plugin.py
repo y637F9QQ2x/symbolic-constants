@@ -42,10 +42,12 @@ from .core.defines import UNDECIDED, parse_defines, skip_unit
 from .core.enumplan import plan_import
 from .core.errors import AnalysisCancelled, LimitError, ParseError
 from .core.policy import OPERAND
+from .core import rank as rank_mod
 from .core.rank import Candidate, candidates, composite_candidates, label, safe_label
 from .core.reads import describe_error
-from .core.report import (MAX_LISTED, ApplyOutcome, apply_report, apply_text, capped, equates_table, equates_text,
-                          import_report, import_text, limit, lookup_report, lookup_text, remove_report, render)
+from .core.report import (MAX_DECOMPOSITIONS, MAX_LISTED, ApplyOutcome, apply_report, apply_text, capped,
+                          equates_table, equates_text, import_report, import_text, limit, lookup_report, lookup_text,
+                          remove_report, render, undecomposed_note)
 from .core.sites import MAX_VALUES, count_same_value, distinct_values, match_sites, same_value
 from .core import state as state_mod
 from .core.state import State, StateTooLarge
@@ -554,11 +556,20 @@ class LookupTask(_Task):
         total = len(candidates(sources.corpus, self.value, width, sources.os, self._info().arch_tags,
                                state.recent, (), sources.include_other_os, 1 << 30))
         # Information only (OFFER_COMPOSITES stays off: nothing here is applied to an operand).
+        oversized: List[Tuple[str, int]] = []
         self.decompositions = composite_candidates(sources.corpus, self.value, width, sources.os,
-                                                   self._info().arch_tags, state.recent, ())
+                                                   self._info().arch_tags, state.recent, (), oversized)
+        undecomposed = [undecomposed_note(name, members, rank_mod.MAX_FLAG_MEMBERS) for name, members in oversized]
+        for note in undecomposed:
+            adapter.log("warn", note)
+        if len(self.decompositions) > MAX_DECOMPOSITIONS:
+            cut = self.decompositions[MAX_DECOMPOSITIONS:]
+            adapter.log("warn", f"the report lists {MAX_DECOMPOSITIONS} flag decompositions and leaves out "
+                                f"{len(cut)} more, of the families " + ", ".join(c.family.name for c in cut))
         self._show(title, lookup_report(self.value, width, self.found, title, total, sources.notes,
-                                        self.decompositions),
-                   lookup_text(self.value, width, self.found, total, sources.notes, self.decompositions))
+                                        self.decompositions, undecomposed),
+                   lookup_text(self.value, width, self.found, total, sources.notes, self.decompositions,
+                               undecomposed))
         self.completed = True
 
 

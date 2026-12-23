@@ -120,6 +120,61 @@ def test_decompose_flags_caps():
     assert len(decompose_flags((1 << 16) - 1, bits, 4)) == 16
 
 
+@pytest.mark.parametrize("value, family, members, expected", [
+    # a dlinfo() request is no dlopen() flag, and the binding mode is one value of a two-bit field
+    (0x102, "RTLD", [("RTLD_LAZY", 1), ("RTLD_NOW", 2), ("RTLD_DI_LINKMAP", 2), ("RTLD_GLOBAL", 0x100)],
+     ("RTLD_NOW", "RTLD_GLOBAL")),
+    (0x3, "RTLD", [("RTLD_LAZY", 1), ("RTLD_NOW", 2), ("RTLD_DI_LINKMAP", 2)], None),
+    # the access mode of open() is one value: O_WRONLY|O_RDWR is none
+    (0x3, "O", [("O_RDONLY", 0), ("O_WRONLY", 1), ("O_RDWR", 2), ("O_ACCMODE", 0x200003)], None),
+    (0x41, "O", [("O_WRONLY", 1), ("O_RDWR", 2), ("O_CREAT", 0x40)], ("O_WRONLY", "O_CREAT")),
+    # of two names with the same bits the canonical one, not the legacy alias
+    (0x802, "O", [("O_RDWR", 2), ("O_NDELAY", 0x800), ("O_NONBLOCK", 0x800)], ("O_RDWR", "O_NONBLOCK")),
+    (0x22, "MAP", [("MAP_SHARED", 1), ("MAP_PRIVATE", 2), ("MAP_SHARED_VALIDATE", 3), ("MAP_TYPE", 0xF),
+                   ("MAP_ANON", 0x20), ("MAP_ANONYMOUS", 0x20)], ("MAP_PRIVATE", "MAP_ANONYMOUS")),
+    # MAP_HUGE_SHIFT is a shift count, MAP_HUGE_* a page size field
+    (0x5404001A, "MAP", [("MAP_PRIVATE", 2), ("MAP_FIXED", 0x10), ("MAP_HUGE_SHIFT", 0x1A), ("MAP_HUGETLB", 0x40000),
+                         ("MAP_HUGE_64KB", 0x40000000), ("MAP_HUGE_2MB", 0x54000000)], None),
+    (0x54040022, "MAP", [("MAP_PRIVATE", 2), ("MAP_ANONYMOUS", 0x20), ("MAP_HUGETLB", 0x40000),
+                         ("MAP_HUGE_64KB", 0x40000000), ("MAP_HUGE_2MB", 0x54000000)],
+     ("MAP_PRIVATE", "MAP_ANONYMOUS", "MAP_HUGETLB", "MAP_HUGE_2MB")),
+    # S_IF* are file types (one value of S_IFMT), S_IREAD an alias of S_IRUSR
+    (0x6000, "STAT", [("S_IFCHR", 0x2000), ("S_IFDIR", 0x4000), ("S_IFBLK", 0x6000), ("S_IFMT", 0xF000)], None),
+    (0x8100, "STAT", [("S_IREAD", 0x100), ("S_IRUSR", 0x100), ("S_IFREG", 0x8000)], ("S_IRUSR", "S_IFREG")),
+])
+def test_decompositions_use_flag_bits_only_and_canonical_names(value, family, members, expected):
+    assert decompose_flags(value, members, 4, family) == expected
+
+
+def test_decompositions_of_the_bundled_linux_flags_are_meaningful():
+    """Pinned against the bundled musl data (Linux x86_64): no request code, no two values of one field, no alias."""
+    from pathlib import Path
+
+    from symbolic_constants.core.corpus import load_bundled
+
+    data = Path(rank.__file__).resolve().parents[1] / "data" / "constants.json.gz"
+    bundled = load_bundled(data.read_bytes())
+
+    def by_family(value):
+        return {c.family.name: c.name for c in composite_candidates(bundled, value, 4, "linux", "x86_64")}
+
+    assert by_family(0x102)["RTLD"] == "RTLD_NOW|RTLD_GLOBAL"
+    assert "O" not in by_family(0x3) and "RTLD" not in by_family(0x3)
+    assert by_family(0x802)["O"] == "O_RDWR|O_NONBLOCK"
+    assert by_family(0x41)["O"] == "O_WRONLY|O_CREAT"
+    assert by_family(0x22)["MAP"] == "MAP_PRIVATE|MAP_ANONYMOUS"
+    assert by_family(0x3)["WAIT"] == "WNOHANG|WUNTRACED"
+    assert "STAT" not in by_family(0x6000) and "AT" not in by_family(0x6000)
+
+
+def test_a_flag_family_over_the_member_limit_is_named_not_dropped_silently(monkeypatch):
+    monkeypatch.setattr(rank, "MAX_FLAG_MEMBERS", 2)
+    oversized = []
+    assert composite_candidates(corpus(), 3, 4, "linux", "x86_64", oversized=oversized) == ()
+    assert oversized == [("PROT", 4)]  # PROT_NONE, PROT_READ, PROT_WRITE and PROT_EXEC
+    assert composite_candidates(corpus(), 3, 4, "linux", "x86_64") == ()  # without a list it still skips
+
+
 def test_composite_candidates_of_flag_families():
     found = composite_candidates(corpus(), 3, 4, "linux", "x86_64", recent=("PROT",))
     assert [c.name for c in found] == ["PROT_READ|PROT_WRITE"] and found[0].parts == ("PROT_READ", "PROT_WRITE")

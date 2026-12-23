@@ -258,6 +258,16 @@ def test_lookup_lists_decompositions_as_information_and_counts_the_ones_it_cuts(
     assert lookup_report(3, 4, found, "t", 1) == lookup_report(3, 4, found, "t", 1, (), ())  # none: unchanged
 
 
+def test_lookup_names_the_flag_families_it_did_not_decompose():
+    note = report.undecomposed_note("CRYPT", 5000, 4096)
+    assert note == "The flag family CRYPT has 5,000 members, over the limit of 4,096: not decomposed."
+    markdown = lookup_report(3, 4, [], "Look up", 0, (), (), [note])
+    assert "The flag family CRYPT has 5,000 members, over the limit of 4,096: not decomposed\\." in markdown
+    text = lookup_text(3, 4, [], 0, ["note"], (), [note])
+    assert text == f"0x3: no name was found in what could be searched; {note}; note"
+    assert lookup_text(3, 4, [], 0) == lookup_text(3, 4, [], 0, (), (), ())  # none: unchanged
+
+
 def test_import_report():
     raw = b"#define A_ONE 1\n#define A_TWO 2\n#define BAD (1/0)\n#define X 1\n#define X 2\n"
     define_set = parse_defines(raw, "LP64")

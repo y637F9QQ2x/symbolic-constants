@@ -81,6 +81,8 @@ def test_hints_name_the_family_that_holds_the_expected_names():
     assert families_for_call("VirtualAlloc", 3, "windows") == ("PAGE_PROTECTION_FLAGS",)
     assert families_for_call("VirtualAlloc", 3, "linux") == ()  # type-library enumerations are Windows only
     assert families_for_call("CreateFileW", 4, "windows") == ("FILE_CREATION_DISPOSITION",)
+    # GENERIC_READ and GENERIC_WRITE are members of GENERIC_ACCESS_RIGHTS, FILE_GENERIC_READ of FILE_ACCESS_RIGHTS
+    assert families_for_call("CreateFileW", 1, "windows") == ("GENERIC_ACCESS_RIGHTS", "FILE_ACCESS_RIGHTS")
     assert families_for_call("RegOpenKeyExA", 3, "windows") == ("REG_SAM_FLAGS",)
     assert families_for_call("RegOpenKeyExA", 0, "windows") == ("HKEY",)
     assert normalize_callee("CreateProcessW") == "CreateProcess" and normalize_callee("MessageBoxA") == "MessageBox"

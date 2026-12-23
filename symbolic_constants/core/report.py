@@ -50,6 +50,7 @@ __all__ = [
     "remove_report",
     "remove_title",
     "render",
+    "undecomposed_note",
 ]
 
 LINK_PREFIX = "binaryninja://?expr="
@@ -437,13 +438,21 @@ def _decomposition_lines(decompositions: Sequence[Candidate], markdown: bool) ->
     return shown + ([more] if more else [])
 
 
+def undecomposed_note(family: str, members: int, most: int) -> str:
+    """Why the flag family ``family`` was not decomposed: it has more than ``most`` members (see
+    :func:`.rank.composite_candidates`)."""
+    return f"The flag family {family} has {limit(members)} members, over the limit of {limit(most)}: not decomposed."
+
+
 def lookup_report(value: int, width: int, found: Sequence[Candidate], title: str, total: int,
-                  notes: Sequence[str] = (), decompositions: Sequence[Candidate] = ()) -> str:
+                  notes: Sequence[str] = (), decompositions: Sequence[Candidate] = (),
+                  undecomposed: Sequence[str] = ()) -> str:
     """The names of a value (``found``, in rank order) out of ``total`` names the searched sources hold.
 
     ``notes`` say what could not be searched; with any of them the counts are lower bounds and the report
     does not say that no name has the value.  ``decompositions`` (composite candidates, one per flag family, see
     :func:`.rank.composite_candidates`) are listed after the names as information only: nothing is applied.
+    ``undecomposed`` names the flag families that were not decomposed (see :func:`undecomposed_note`).
     """
     lines = [f"# {md_escape(title)}", "", f"Names of `{format_value(value, width)}` ({8 * width}-bit), in rank order."]
     lines.append("")
@@ -461,13 +470,14 @@ def lookup_report(value: int, width: int, found: Sequence[Candidate], title: str
         lines += ["", "Flag decompositions of the value (information only; each is a decomposition the bundled flag "
                       "family allows, not necessarily the only one):", ""]
         lines += _decomposition_lines(decompositions, True)
-    for note in notes:
+    for note in list(undecomposed) + list(notes):
         lines += ["", md_escape(note)]
     return "\n".join(lines) + "\n"
 
 
 def lookup_text(value: int, width: int, found: Sequence[Candidate], total: Optional[int] = None,
-                notes: Sequence[str] = (), decompositions: Sequence[Candidate] = ()) -> str:
+                notes: Sequence[str] = (), decompositions: Sequence[Candidate] = (),
+                undecomposed: Sequence[str] = ()) -> str:
     """The plain-text twin of :func:`lookup_report`."""
     head = f"{format_value(value, width)}: "
     if not found:
@@ -478,7 +488,7 @@ def lookup_text(value: int, width: int, found: Sequence[Candidate], total: Optio
     if total is not None and total > len(found):
         parts.append(f"{render(count_of(total - len(found), notes))} more names are not listed (setting Names listed)")
     parts += _decomposition_lines(decompositions, False)
-    parts += [_plain(note) for note in notes]
+    parts += [_plain(note) for note in list(undecomposed) + list(notes)]
     return "; ".join(parts)
 
 

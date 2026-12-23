@@ -58,8 +58,36 @@ _SOURCE_TIERS: Mapping[str, int] = MappingProxyType({"view": TIER_VIEW, "user": 
 #: render an OR of enumeration members for an operand; until then they stay off.
 OFFER_COMPOSITES = False
 MAX_FLAG_PARTS = 16
-MAX_FLAG_MEMBERS = 256
+#: Most members of one flag family a decomposition is searched in (the greedy cover is O(n log n) in them): far
+#: above the largest bundled flag family (Windows ``CRYPT``, 319 members).  A family over it is named to the caller
+#: (see :func:`composite_candidates`), never dropped silently.
+MAX_FLAG_MEMBERS = 4096
 LABEL_LIMIT = 120
+
+#: Members of bundled flag families that are no flag bit (masks, shift counts, request codes, handles and magic
+#: values): never part of a decomposition.  Names that start with one of :data:`_NOT_FLAG_PREFIXES` are none either.
+_NOT_FLAGS = frozenset({
+    "AT_FDCWD", "AT_STATX_SYNC_TYPE", "MAP_FAILED", "MAP_HUGE_MASK", "MAP_HUGE_SHIFT", "MAP_TYPE", "MS_MGC_MSK",
+    "MS_RMT_MASK", "O_ACCMODE", "RTLD_DEFAULT", "RTLD_NEXT", "S_IFMT",
+})
+_NOT_FLAG_PREFIXES = ("RTLD_DI_",)  # dlinfo() requests, not dlopen() flags
+#: Multi-bit fields of bundled flag families: ``(family name, field mask, member names, member name prefixes)``.
+#: A value holds one value of a field, so a decomposition uses a member of the field only when the member's bits
+#: are the value's bits under the mask (``0x3`` has no ``O_*`` decomposition: ``O_WRONLY|O_RDWR`` is no open mode).
+_FIELDS: Tuple[Tuple[str, int, frozenset, Tuple[str, ...]], ...] = (
+    ("O", 0x3, frozenset({"O_RDONLY", "O_WRONLY", "O_RDWR"}), ()),  # the access mode
+    ("RTLD", 0x3, frozenset({"RTLD_LAZY", "RTLD_NOW"}), ()),  # the binding mode
+    ("MAP", 0xF, frozenset({"MAP_SHARED", "MAP_PRIVATE", "MAP_SHARED_VALIDATE"}), ()),  # MAP_TYPE
+    ("MAP", 0x3F << 26, frozenset(), ("MAP_HUGE_",)),  # MAP_HUGE_MASK << MAP_HUGE_SHIFT: the huge page size
+    ("STAT", 0xF000, frozenset(), ("S_IF",)),  # S_IFMT: the file type
+    ("AT", 0x6000, frozenset({"AT_STATX_SYNC_AS_STAT", "AT_STATX_FORCE_SYNC", "AT_STATX_DONT_SYNC"}), ()),
+)
+#: Legacy or secondary names of a flag that another member of its family has with the same bits: a decomposition
+#: takes the canonical one (``O_NONBLOCK``, not ``O_NDELAY``).
+_ALIASES = frozenset({
+    "MAP_ANON", "O_EXEC", "O_NDELAY", "O_RSYNC", "O_SEARCH", "S_IEXEC", "S_IREAD", "S_IWRITE", "SA_NOMASK",
+    "SA_ONESHOT", "WSTOPPED",
+})
 
 
 @dataclass(frozen=True)
@@ -130,11 +158,16 @@ def candidates(corpus: Corpus, value: int, width: int, os: Optional[str], arch: 
 
 
 def composite_candidates(corpus: Corpus, value: int, width: int, os: Optional[str], arch: ArchSpec,
-                         recent: Sequence[str] = (), hints: Sequence[str] = ()) -> Tuple[Candidate, ...]:
-    """``A|B|...`` names of ``value`` from every flag family of ``os`` that covers it exactly (one per family).
+                         recent: Sequence[str] = (), hints: Sequence[str] = (),
+                         oversized: Optional[List[Tuple[str, int]]] = None) -> Tuple[Candidate, ...]:
+    """``A|B|...`` names of ``value`` from every flag family of ``os`` that the greedy search covers exactly (one per
+    family).
 
     Each is *a* cover the greedy search of :func:`decompose_flags` found, not necessarily the only one (members
-    whose masks overlap, such as ``O_ACCMODE``, can allow several).  The constants are read in one pass.
+    whose masks overlap can allow several, and a family whose members overlap may cover the value without the greedy
+    search finding it).  A family with more than :data:`MAX_FLAG_MEMBERS` members is not decomposed: ``oversized``
+    (when given) is told ``(family name, member count)`` of each, so the caller can say so.  The constants are read
+    in one pass.
     """
     flag_families = {family.id: family for family in corpus.families.values()
                      if family.flags and family.os in ("any", os)}
@@ -145,7 +178,11 @@ def composite_candidates(corpus: Corpus, value: int, width: int, os: Optional[st
             members_of[c.family].append((c.name, to_unsigned(c.value, width)))
     out: List[Candidate] = []
     for family_id, family in flag_families.items():
-        parts = decompose_flags(value, members_of[family_id], width)
+        if len(members_of[family_id]) > MAX_FLAG_MEMBERS:
+            if oversized is not None:
+                oversized.append((family.name, len(members_of[family_id])))
+            continue
+        parts = decompose_flags(value, members_of[family_id], width, family.name)
         if parts is None:
             continue
         tier = _tier(family, os, tuple(recent), tuple(hints), False) or (TIER_BUNDLED, 0)
@@ -154,19 +191,35 @@ def composite_candidates(corpus: Corpus, value: int, width: int, os: Optional[st
     return tuple(sorted(out, key=lambda c: c.sort_key))
 
 
-def decompose_flags(value: int, members: Sequence[Tuple[str, int]], width: int) -> Optional[Tuple[str, ...]]:
+def _is_flag(name: str, bits: int, target: int, family: str) -> bool:
+    """Whether the member ``name`` (``bits``) of the flag family ``family`` can be part of a cover of ``target``."""
+    if name in _NOT_FLAGS or name.startswith(_NOT_FLAG_PREFIXES):
+        return False
+    for field_family, field_mask, names, prefixes in _FIELDS:
+        if field_family == family and (name in names or name.startswith(prefixes)):
+            return bits == target & field_mask
+    return True
+
+
+def decompose_flags(value: int, members: Sequence[Tuple[str, int]], width: int,
+                    family: str = "") -> Optional[Tuple[str, ...]]:
     """An exact cover of ``value`` by OR-ing flag ``members``, or None.
 
     Never for 0 or all ones, never with more than :data:`MAX_FLAG_PARTS`
     parts or from more than :data:`MAX_FLAG_MEMBERS` members, and never a
-    single member (that is the plain name).  Wider members are tried first.
+    single member (that is the plain name).  Wider members are tried first,
+    and of members with the same bits the canonical one (not one of
+    :data:`_ALIASES`).  Members that are no flag bit (:data:`_NOT_FLAGS`)
+    are left out, and with the name of the bundled flag ``family`` a
+    multi-bit field gives at most its one value (see :data:`_FIELDS`).
     """
     target = to_unsigned(value, width)
     if target == 0 or target == mask(width) or len(members) > MAX_FLAG_MEMBERS:
         return None
     usable = sorted(((name, to_unsigned(member, width)) for name, member in members
-                     if to_unsigned(member, width) and not to_unsigned(member, width) & ~target),
-                    key=lambda item: (-bin(item[1]).count("1"), item[1], item[0]))
+                     if to_unsigned(member, width) and not to_unsigned(member, width) & ~target and
+                     _is_flag(name, to_unsigned(member, width), target, family)),
+                    key=lambda item: (-bin(item[1]).count("1"), item[1], item[0] in _ALIASES, item[0]))
     remaining = target
     parts: List[Tuple[int, str]] = []
     for name, bits in usable:

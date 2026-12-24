@@ -73,8 +73,8 @@ Cancelling, undo, failed reads, read-back and the stored equates are described u
 - **Plugins > Symbolic Constants > Name Constant in Selection...** (on a selection): lists the values of the
   selected code, most frequent first (a value is counted at its operand's width, so a 4-byte `-1` is one value
   whichever way the instruction encodes it; memory displacements are left out), then works like Name
-  Constant... for Every matching operand in the selection or in the program. It reads the disassembly only,
-  so its report has no count of the High Level IL constants that are not displayable.
+  Constant... with the scopes Every matching operand in the selection and Every matching operand in the program. It
+  reads the disassembly only, so its report has no count of the High Level IL constants that are not displayable.
 - **Plugins > Symbolic Constants > Look Up Value...**: asks for a value (decimal, `0x` hexadecimal, negative,
   C suffixes such as `UL` are fine) and shows its names in a report, as many as the Names listed setting allows,
   and how many more there are. It changes nothing. When a source of names was not searched in full (the bundled
@@ -339,7 +339,7 @@ out of range at the nearest limit), and the log says so at every command.
 ## Limitations
 
 - The bundled sets cover Windows and Linux. On macOS, FreeBSD and unknown platforms no bundled set is searched
-  unless Bundled constant sets is `all`, `windows` or `linux`; the view's and the type libraries'
+  unless the Bundled constant sets setting is `all`, `windows` or `linux`; the view's and the type libraries'
   enumerations and imported headers work everywhere.
 - The Windows set holds the families listed above and only constants that are in no win32metadata
   enumeration; enumeration members (for example `SW_SHOW` or `MEM_COMMIT`) come from Binary Ninja's type
@@ -365,7 +365,7 @@ out of range at the nearest limit), and the log says so at every command.
 - The High Level IL constants of a call are offered through the address and operand index their tokens carry,
   as the Binary Ninja API documents for integer displays; this has not been tried in a licensed Binary Ninja's
   user interface yet. The constants of the instruction itself are always offered too, and when exactly one
-  operand of that instruction holds the value, This operand sets the display for both, so the name shows
+  operand of that instruction holds the value, choosing This operand sets the display for both, so the name shows
   in the disassembly and in the IL views. An operand of another width holds the value only when it is its
   zero or sign extension and the chosen name names it at that width too. The function and program scopes find
   the operands in the disassembly.

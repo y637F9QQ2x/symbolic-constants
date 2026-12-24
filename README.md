@@ -52,16 +52,16 @@ Every command is in **Plugins > Symbolic Constants**:
 | Remove Equate... | Choose a name; puts back the previous display of every operand that still shows it, and takes it out of the record. |
 | Import #define Constants from Header... | Turns the integer `#define` lines of a C header into enumerations. |
 
-Cancelling, undo, failed reads, read-back and the stored equates work the same way for every command and are
-described under [Safety, undo and read-back](#safety-undo-and-read-back).
+Cancelling, undo, failed reads, read-back and the stored equates are described under
+[Safety, undo and read-back](#safety-undo-and-read-back).
 
 - **Plugins > Symbolic Constants > Name Constant...** (on an instruction): lists the integer operands at the
   cursor (several on one line, memory displacements such as `[rbp-0x8]`, and the constants of the High Level IL
   statement there, which can come from an earlier instruction such as the `mov` that loaded a call argument).
-  Then it lists the known names of the chosen value in rank order (at most Names listed of them); the entry
+  Then it lists the known names of the chosen value in rank order (the Names listed setting caps them); the entry
   at the top, Type a name..., takes any C identifier of at most 128 characters (one that is not in the list
   becomes a name of the family `USER`). Last, choose where to apply it (This operand, Every matching operand in
-  this function or Every matching operand in the program) and whether to Replace existing constant displays.
+  this function or Every matching operand in the program) and whether Replace existing constant displays is ticked.
   The two wider scopes leave memory displacements out, except the operand you chose. Binary Ninja keeps a display
   per function, so an operand that two functions hold is named, and counted, in each. It keys a
   display on the raw value of a token, and the disassembly and the High Level IL of one operand can carry two (a
@@ -76,7 +76,7 @@ described under [Safety, undo and read-back](#safety-undo-and-read-back).
   Constant... for Every matching operand in the selection or in the program. It reads the disassembly only,
   so its report has no count of the High Level IL constants that are not displayable.
 - **Plugins > Symbolic Constants > Look Up Value...**: asks for a value (decimal, `0x` hexadecimal, negative,
-  C suffixes such as `UL` are fine) and shows its names in a report, at most Names listed of them
+  C suffixes such as `UL` are fine) and shows its names in a report, as many as the Names listed setting allows,
   and how many more there are. It changes nothing. When a source of names was not searched in full (the bundled
   constants could not be loaded or are not searched for the view's platform, the view's platform or architecture,
   its enumerations or its type libraries could not be read, or a limit was reached), the report says so in a note,
@@ -176,10 +176,10 @@ described under [Safety, undo and read-back](#safety-undo-and-read-back).
 
 ### Safety, undo and read-back
 
-Commands run in the background with Cancel, one at a time per view, and the changes a command makes to the view's
-types and displays are one undo step. The stored equates are not part of that step (see The stored equates and
-Undo). When Binary Ninja cannot give a value of the view that a change depends on (the image base where the stored
-equates are placed, the stored equates themselves, or a way to undo the change), the command changes nothing and says so. Every
+Commands run in the background with Cancel, one at a time per view, and the changes a command makes to the view's types
+and displays are one undo step. The stored equates are not part of that step (see The stored equates and Undo). When
+Binary Ninja cannot give a value of the view that a change depends on (the image base where the stored equates are
+placed, the stored equates themselves, or a way to undo the change), the command changes nothing and says so. Every
 change is read back once it is made: an operand's display, an enumeration (its type id, and its members, which must be
 exactly the members it held before the change, unchanged and in order, followed by the new ones), an imported type and
 the stored equates; and once every display is set, each enumeration the report counts an operand as showing the name

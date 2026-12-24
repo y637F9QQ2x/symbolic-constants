@@ -5,8 +5,8 @@ itself and the import of the package) on small fixtures while the fake API recor
 that the plugin's own code reads; an access from the fake's own code is not counted.  :data:`APIS` describes
 every recorded name, and a test fails when the plugin uses one it does not describe (or :data:`APIS` describes
 one it no longer uses), so a new, uninstrumented call fails the suite.  :data:`INVENTORY` lists the plugin's
-Binary Ninja call sites by function, and a test checks that discovery reached every one of them from the function
-:data:`INVENTORY` names (:data:`FAULT_PROBES` adds the few that only a fault reaches).
+Binary Ninja call sites by the anchor that marks each one in the source, and a test checks that discovery reached
+every one of them at the marked statement (:data:`FAULT_PROBES` adds the few that only a fault reaches).
 
 Each case of the matrix runs one command on one fixture with exactly one of those APIs faulted (:class:`Fault`):
 

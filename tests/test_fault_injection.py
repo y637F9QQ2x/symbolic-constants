@@ -4,11 +4,11 @@ Discovery runs every command entry point (the actions ``register()`` hands to ``
 itself and the import of the package) on small fixtures while the fake API records each attribute and method
 that the plugin's own code reads; an access from the fake's own code is not counted.  :data:`APIS` describes
 every recorded name, and a test fails when the plugin uses one it does not describe (or :data:`APIS` describes
-one it no longer uses), so a new, uninstrumented call fails the suite.  :data:`INVENTORY` lists the call sites
-of the audit inventory, and a test checks that discovery reached every one of them from the function the
-inventory names (:data:`FAULT_PROBES` adds the few that only a fault reaches).
+one it no longer uses), so a new, uninstrumented call fails the suite.  :data:`INVENTORY` lists the plugin's
+Binary Ninja call sites by function, and a test checks that discovery reached every one of them from the function
+:data:`INVENTORY` names (:data:`FAULT_PROBES` adds the few that only a fault reaches).
 
-Each case of the matrix runs one command on one fixture with ONE of those APIs faulted (:class:`Fault`):
+Each case of the matrix runs one command on one fixture with exactly one of those APIs faulted (:class:`Fault`):
 
 - for the whole run it raises (``RuntimeError``; ``OSError`` for a file read, as a file read does), answers
   empty (None, an empty list, string or mapping), or, for an answer of several parts (a pair, or an iteration of

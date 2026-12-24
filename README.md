@@ -10,19 +10,19 @@ Binary Ninja's Select Enum dialog shows a constant as a member of an enumeration
 names Symbolic Constants adds are the `#define` constants, which no enumeration holds, and it searches them in
 one list together with the other sources of names:
 
-- **#define constants.** A bundled, offline set of integer constants of Windows (the win32metadata constants
+- A bundled, offline set of integer `#define` constants of Windows (the win32metadata constants
   that are in no enumeration: `HKEY_*`, `INFINITE`, `DLL_PROCESS_*`, `SC_MANAGER_*`, `SERVICE_*`, `STATUS_*`,
   `EXCEPTION_*`, `WM_*`, `CRYPT_*`, `PROV_*`, `CSIDL_*`, `INTERNET_*`, `HTTP_*`, `WINHTTP_*`, socket `SO_*` and
   `SOL_*`) and Linux (musl's headers, with values per architecture: `PROT_*`, `MAP_*`, `MADV_*`, `O_*`, `AT_*`,
   `F_*`, `SEEK_*`, errno, signals, `SA_*`, `AF_*`, `SOCK_*`, `IPPROTO_*`, `SOL_*`, `SO_*`, `MSG_*`, `SHUT_*`,
   `TCP_*`, `IP_*`, `CLONE_*`, `PR_*`, `PTRACE_*`, `MS_*`, `S_I*`, `W*` options, `RLIMIT_*`, `FUTEX_*`,
   `EPOLL*`, `EPOLL_CTL_*`, `IN_*`, `RTLD_*` and `POLL*`).
-- **Your own headers.** Import #define Constants from Header... turns the integer `#define` lines of a C header
-  into enumerations.
-- **Enumerations** already in the view, and those of the view's type libraries (a chosen one is imported).
+- The integer `#define` lines of your own C headers, which Import #define Constants from Header... turns into
+  enumerations.
+- The enumerations already in the view, and those of the view's type libraries (a chosen one is imported).
 
 A name is applied to one operand, or to the matching operands of the function, of a selection or of the program
-(found in the disassembly, see Limitations). An Equates table lists the names in use, and Remove Equate puts the
+(found in the disassembly, see Limitations). An Equates table lists the names in use, and Remove Equate... puts the
 previous displays back.
 
 The list of names is ranked, because one value can have thousands of names: first the families the surrounding
@@ -30,9 +30,9 @@ call expects (argument 0 of `RegOpenKeyExW` takes `HKEY_*`, `socket` takes `AF_*
 `mmap` takes `PROT_*` and `MAP_*`, `epoll_ctl` takes `EPOLL_CTL_*`; on Windows the type-library enumerations
 such as `ALG_ID` for `CryptCreateHash`, `PAGE_PROTECTION_FLAGS` for `VirtualAlloc` and `VirtualProtect`, or
 `FILE_SHARE_MODE` for `CreateFile` count too; these hints use the win32metadata enumeration names, and one that
-the view's type libraries do not carry under that name simply ranks nothing), then the families you used
-recently in this view, then the view's enumerations, the type libraries, the bundled set of the view's operating system and architecture, and
-imported headers. The list is filterable as you type.
+the view's type libraries do not carry under that name ranks nothing), then the families you used recently in
+this view, then the view's enumerations, the type libraries, the bundled set of the view's operating system and
+architecture, and imported headers. Typing filters the list.
 
 ## Installation
 
@@ -52,18 +52,18 @@ Every command is in **Plugins > Symbolic Constants**:
 | Remove Equate... | Choose a name; puts back the previous display of every operand that still shows it, and takes it out of the record. |
 | Import #define Constants from Header... | Turns the integer `#define` lines of a C header into enumerations. |
 
-What every command guarantees about cancelling, undo, reads that fail, read-back and the stored equates is in
-[Safety, undo and read-back](#safety-undo-and-read-back). The details of each command follow.
+Cancelling, undo, failed reads, read-back and the stored equates work the same way for every command and are
+described under [Safety, undo and read-back](#safety-undo-and-read-back).
 
 - **Plugins > Symbolic Constants > Name Constant...** (on an instruction): lists the integer operands at the
   cursor (several on one line, memory displacements such as `[rbp-0x8]`, and the constants of the High Level IL
   statement there, which can come from an earlier instruction such as the `mov` that loaded a call argument).
-  Then it lists the known names of the chosen value in rank order (at most **Names listed** of them); the entry
-  at the top, **Type a name...**, takes any C identifier of at most 128 characters (one that is not in the list
-  becomes a name of the family `USER`). Last, choose where to apply it: **This operand**, **Every matching
-  operand in this function** or **Every matching operand in the program**, and whether to **Replace existing
-  constant displays**. The two wider scopes leave memory displacements out, except the operand you chose. Binary
-  Ninja keeps a display per function, so an operand that two functions hold is named, and counted, in each. It keys a
+  Then it lists the known names of the chosen value in rank order (at most Names listed of them); the entry
+  at the top, Type a name..., takes any C identifier of at most 128 characters (one that is not in the list
+  becomes a name of the family `USER`). Last, choose where to apply it (This operand, Every matching operand in
+  this function or Every matching operand in the program) and whether to Replace existing constant displays.
+  The two wider scopes leave memory displacements out, except the operand you chose. Binary Ninja keeps a display
+  per function, so an operand that two functions hold is named, and counted, in each. It keys a
   display on the raw value of a token, and the disassembly and the High Level IL of one operand can carry two (a
   4-byte immediate and its sign-extended IL constant): the name is set for both, and the operand is counted once in its
   function, as applied when one of its displays was set and as already showing the name only when each of them shows
@@ -73,10 +73,10 @@ What every command guarantees about cancelling, undo, reads that fail, read-back
 - **Plugins > Symbolic Constants > Name Constant in Selection...** (on a selection): lists the values of the
   selected code, most frequent first (a value is counted at its operand's width, so a 4-byte `-1` is one value
   whichever way the instruction encodes it; memory displacements are left out), then works like Name
-  Constant... for **Every matching operand in the selection** or in the program. It reads the disassembly only,
+  Constant... for Every matching operand in the selection or in the program. It reads the disassembly only,
   so its report has no count of the High Level IL constants that are not displayable.
 - **Plugins > Symbolic Constants > Look Up Value...**: asks for a value (decimal, `0x` hexadecimal, negative,
-  C suffixes such as `UL` are fine) and shows its names in a report, at most **Names listed** of them
+  C suffixes such as `UL` are fine) and shows its names in a report, at most Names listed of them
   and how many more there are. It changes nothing. When a source of names was not searched in full (the bundled
   constants could not be loaded or are not searched for the view's platform, the view's platform or architecture,
   its enumerations or its type libraries could not be read, or a limit was reached), the report says so in a note,
@@ -176,11 +176,10 @@ What every command guarantees about cancelling, undo, reads that fail, read-back
 
 ### Safety, undo and read-back
 
-Commands run in the background with Cancel, one at a time per
-view, and the changes a command makes to the view's types and displays are one undo step. The stored equates are no
-part of that step, since Binary Ninja's undo does not revert a view's metadata (see The stored equates and Undo). When
-Binary Ninja cannot give a value of the view that a change depends on (the image base where the stored equates are
-placed, the stored equates themselves, or a way to undo the change), the command changes nothing and says so. Every
+Commands run in the background with Cancel, one at a time per view, and the changes a command makes to the view's
+types and displays are one undo step. The stored equates are not part of that step (see The stored equates and
+Undo). When Binary Ninja cannot give a value of the view that a change depends on (the image base where the stored
+equates are placed, the stored equates themselves, or a way to undo the change), the command changes nothing and says so. Every
 change is read back once it is made: an operand's display, an enumeration (its type id, and its members, which must be
 exactly the members it held before the change, unchanged and in order, followed by the new ones), an imported type and
 the stored equates; and once every display is set, each enumeration the report counts an operand as showing the name
@@ -340,7 +339,7 @@ out of range at the nearest limit), and the log says so at every command.
 ## Limitations
 
 - The bundled sets cover Windows and Linux. On macOS, FreeBSD and unknown platforms no bundled set is searched
-  unless **Bundled constant sets** is `all`, `windows` or `linux`; the view's and the type libraries'
+  unless Bundled constant sets is `all`, `windows` or `linux`; the view's and the type libraries'
   enumerations and imported headers work everywhere.
 - The Windows set holds the families listed above and only constants that are in no win32metadata
   enumeration; enumeration members (for example `SW_SHOW` or `MEM_COMMIT`) come from Binary Ninja's type
@@ -354,7 +353,7 @@ out of range at the nearest limit), and the log says so at every command.
 - Names made of several flags (`PROT_READ|PROT_WRITE`) are not offered: an enumeration display shows one member
   per operand, and whether Binary Ninja renders an OR of members has not been confirmed yet. The Look Up Value...
   report lists such decompositions as information only.
-- A constant that analysis folded into an expression, and that is no operand of any instruction, cannot be shown as
+- A constant that analysis folded into an expression, and that is not an operand of any instruction, cannot be shown as
   a name; the command says so and changes nothing. The Name Constant... report counts the High Level IL constants
   of the chosen value at the cursor's line that are not displayable: every integer or possible address token there
   that carries no operand index or no instruction address, so that no display can reach it (every other one is
@@ -366,7 +365,7 @@ out of range at the nearest limit), and the log says so at every command.
 - The High Level IL constants of a call are offered through the address and operand index their tokens carry,
   as the Binary Ninja API documents for integer displays; this has not been tried in a licensed Binary Ninja's
   user interface yet. The constants of the instruction itself are always offered too, and when exactly one
-  operand of that instruction holds the value, **This operand** sets the display for both, so the name shows
+  operand of that instruction holds the value, This operand sets the display for both, so the name shows
   in the disassembly and in the IL views. An operand of another width holds the value only when it is its
   zero or sign extension and the chosen name names it at that width too. The function and program scopes find
   the operands in the disassembly.
